@@ -1,0 +1,97 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-body: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Full-Interface Dynamic Game Theme Tokens (Light defaults) */
+  --theme-canvas: #F6F7F9;
+  --theme-surface: #FFFFFF;
+  --theme-surface-alt: #F1F4F8;
+  --theme-border: #E2E8F0;
+
+  --game-accent: #2563EB;
+  --game-accent-soft: rgba(37, 99, 235, 0.12);
+  --game-accent-fg: #FFFFFF;
+  --game-secondary: #0D9488;
+  --game-surface-tint: rgba(37, 99, 235, 0.06);
+}
+
+.dark {
+  --theme-canvas: #0B0F17;
+  --theme-surface: #111722;
+  --theme-surface-alt: #0E131D;
+  --theme-border: #1E293B;
+}
+
+html {
+  font-family: var(--font-body);
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: var(--theme-canvas);
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: var(--font-display);
+  text-wrap: balance;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.dark body {
+  letter-spacing: 0.008em;
+}
+
+/* Reusable semantic surface helpers tied to active game palette */
+.surface-card {
+  background-color: var(--theme-surface);
+  border-color: var(--theme-border);
+}
+
+.surface-alt {
+  background-color: var(--theme-surface-alt);
+  border-color: var(--theme-border);
+}
+
+:focus-visible {
+  outline: 2px solid var(--game-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}

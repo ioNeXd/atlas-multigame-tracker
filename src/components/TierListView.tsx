@@ -1,0 +1,554 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowUpDown,
+  ChevronLeft,
+  ChevronRight,
+  Info,
+  Search,
+} from 'lucide-react';
+import { applyPerspectiveToTierEntry, inferLolChampionLanes, TIER_ORDER } from '../lib/analytics';
+import type {
+  ApiProviderConfig,
+  GameAdapter,
+  LiveGameCatalog,
+  TierEntry,
+  TierRank,
+} from '../lib/types';
+import { HeroPortrait } from './GameAssets';
+
+interface TierListViewProps {
+  game: GameAdapter;
+  liveCatalog: LiveGameCatalog | null;
+  activeProvider: ApiProviderConfig;
+  ddragonVersion?: string;
+  onSelectHero: (hero: TierEntry) => void;
+}
+
+type SortKey = 'tier' | 'winRate' | 'pickRate' | 'kda' | 'avgDamage' | 'avgResourcePerMin' | 'matchesSampled';
+
+const ALL_TIERS: Array<'Todos' | TierRank> = ['Todos', 'S+', 'S', 'A', 'B', 'C', 'D', 'F'];
+const LOL_LANES = ['Todas', 'Topo', 'Selva', 'Meio', 'Atirador', 'Suporte'] as const;
+const PAGE_SIZE = 50;
+
+export function getTierColorClasses(tier: TierRank): string {
+  switch (tier) {
+    case 'S+':
+      return 'text-amber-500 dark:text-amber-300 border-amber-500/40 bg-amber-500/10';
+    case 'S':
+      return 'text-sky-600 dark:text-sky-300 border-sky-500/40 bg-sky-500/10';
+    case 'A':
+      return 'text-emerald-600 dark:text-emerald-400 border-emerald-500/40 bg-emerald-500/10';
+    case 'B':
+      return 'text-indigo-600 dark:text-indigo-300 border-indigo-500/40 bg-indigo-500/10';
+    case 'C':
+      return 'text-slate-600 dark:text-slate-300 border-slate-500/35 bg-slate-500/10';
+    case 'D':
+      return 'text-orange-600 dark:text-orange-400 border-orange-500/40 bg-orange-500/10';
+    case 'F':
+      return 'text-rose-600 dark:text-rose-400 border-rose-500/40 bg-rose-500/10';
+  }
+}
+
+export function TierListView({
+  game,
+  liveCatalog,
+  activeProvider,
+  ddragonVersion,
+  onSelectHero,
+}: TierListViewProps) {
+  const [selectedFunction, setSelectedFunction] = useState<string>('Todas');
+  const [selectedLane, setSelectedLane] = useState<string>('Todas');
+  const [selectedTier, setSelectedTier] = useState<'Todos' | TierRank>('Todos');
+  const [search, setSearch] = useState('');
+  const [sortBy, setSortBy] = useState<SortKey>('tier');
+  const [sortAsc, setSortAsc] = useState(false);
+  const [page, setPage] = useState(1);
+  const [showAll, setShowAll] = useState(false);
+
+  const sourceHeroes = liveCatalog?.heroes?.length ? liveCatalog.heroes : game.tierList;
+
+  const availableFunctions = useMemo(() => {
+    if (liveCatalog?.functions && liveCatalog.functions.length > 0) {
+      return Array.from(new Set(['Todas', ...liveCatalog.functions]));
+    }
+    return Array.from(new Set(['Todas', ...game.roles]));
+  }, [liveCatalog?.functions, game.roles]);
+
+  useEffect(() => {
+    setSelectedFunction('Todas');
+    setSelectedLane('Todas');
+    setSelectedTier('Todos');
+    setSearch('');
+    setPage(1);
+  }, [game.id]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [selectedFunction, selectedLane, selectedTier, search, sortBy, sortAsc]);
+
+  const rows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const mapped = sourceHeroes.map((entry) =>
+      applyPerspectiveToTierEntry(entry, activeProvider)
+    );
+
+    const filtered = mapped.filter((entry) => {
+      if (selectedFunction !== 'Todas') {
+        const funcs = entry.functions?.length ? entry.functions : [entry.role];
+        if (!funcs.includes(selectedFunction) && entry.role !== selectedFunction) {
+          return false;
+        }
+      }
+      if (game.id === 'lol' && selectedLane !== 'Todas') {
+        const entryLanes =
+          entry.lanes && entry.lanes.length > 0
+            ? entry.lanes
+            : inferLolChampionLanes(entry.assetKey || entry.name, entry.functions || [entry.role]);
+        if (!entryLanes.includes(selectedLane)) {
+          return false;
+        }
+      }
+      if (selectedTier !== 'Todos' && entry.tier !== selectedTier) {
+        return false;
+      }
+      if (q) {
+        const fnText = (entry.functions ?? [entry.role]).join(' ').toLowerCase();
+        const laneText = (entry.lanes ?? []).join(' ').toLowerCase();
+        if (
+          !entry.name.toLowerCase().includes(q) &&
+          !entry.subtitle.toLowerCase().includes(q) &&
+          !fnText.includes(q) &&
+          !laneText.includes(q)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    return filtered.sort((a, b) => {
+      let diff = 0;
+      if (sortBy === 'tier') {
+        diff = TIER_ORDER[a.tier] - TIER_ORDER[b.tier];
+        if (diff === 0) diff = (a.tierScore ?? a.winRate) - (b.tierScore ?? b.winRate);
+      } else {
+        diff = a[sortBy] - b[sortBy];
+      }
+      return sortAsc ? diff : -diff;
+    });
+  }, [sourceHeroes, activeProvider, selectedFunction, selectedLane, selectedTier, search, sortBy, sortAsc, game.id]);
+
+  const effectivePageSize = showAll ? Math.max(1, rows.length) : PAGE_SIZE;
+  const totalPages = Math.max(1, Math.ceil(rows.length / effectivePageSize));
+  const safePage = Math.min(page, totalPages);
+  const paginatedRows = showAll
+    ? rows
+    : rows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
+  const toggleSort = (key: SortKey) => {
+    if (sortBy === key) {
+      setSortAsc((prev) => !prev);
+    } else {
+      setSortBy(key);
+      setSortAsc(false);
+    }
+  };
+
+  const tierDistribution = useMemo(() => {
+    const counts: Record<TierRank, number> = {
+      'S+': 0,
+      S: 0,
+      A: 0,
+      B: 0,
+      C: 0,
+      D: 0,
+      F: 0,
+    };
+    for (const h of sourceHeroes) {
+      counts[h.tier] = (counts[h.tier] ?? 0) + 1;
+    }
+    return counts;
+  }, [sourceHeroes]);
+
+  return (
+    <div className="space-y-5">
+      {/* Transparent Formula & Official API Context Bar */}
+      <div className="surface-card rounded-xl border p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <Info
+            className="h-4 w-4 shrink-0 mt-0.5"
+            style={{ color: 'var(--game-accent)' }}
+            aria-hidden="true"
+          />
+          <div className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            <span className="font-semibold text-slate-900 dark:text-slate-100">
+              Tier List Oficial ({sourceHeroes.length} {game.id === 'lol' ? 'campeões' : 'heróis'}) ·
+              Escala S+ até F:
+            </span>{' '}
+            Calculado via Winrate com suavização Bayesiana (52%), Pickrate (26%) e eficiência KDA
+            (22%) padronizados por Z-Score. As funções exibidas vêm diretamente da API oficial (
+            {game.id === 'lol' ? 'tags do Riot Data Dragon' : 'hero_type e tags da Deadlock API'}).
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5 font-mono-tabular text-[11px] shrink-0 flex-wrap">
+          {(['S+', 'S', 'A', 'B', 'C', 'D', 'F'] as TierRank[]).map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => setSelectedTier((prev) => (prev === t ? 'Todos' : t))}
+              className={`px-2 py-0.5 rounded border font-semibold transition-opacity ${getTierColorClasses(t)} ${
+                selectedTier !== 'Todos' && selectedTier !== t ? 'opacity-40' : 'opacity-100'
+              }`}
+              title={`Filtrar Tier ${t} (${tierDistribution[t]} personagens)`}
+            >
+              {t}: {tierDistribution[t]}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Filters Toolbar */}
+      <div className="surface-card rounded-xl border p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          {/* Official API Function Filter */}
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filtrar por função oficial">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">
+              Função:
+            </span>
+            {availableFunctions.map((fn) => (
+              <button
+                key={fn}
+                type="button"
+                onClick={() => setSelectedFunction(fn)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  selectedFunction === fn
+                    ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)] font-semibold'
+                    : 'surface-alt border text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                }`}
+              >
+                {fn}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative w-full lg:w-72 shrink-0">
+            <Search
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={`Buscar ${game.id === 'lol' ? 'campeão' : 'herói'} ou função...`}
+              aria-label="Buscar personagem na Tier List"
+              className="surface-alt w-full h-9 pl-9 pr-3 rounded-lg border text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+            />
+          </div>
+        </div>
+
+        {/* LoL Rota (Lane) Filter alongside Função */}
+        {game.id === 'lol' && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--theme-border)]" role="group" aria-label="Filtrar por rota">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">
+              Rota:
+            </span>
+            {LOL_LANES.map((lane) => (
+              <button
+                key={lane}
+                type="button"
+                onClick={() => setSelectedLane(lane)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  selectedLane === lane
+                    ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)] font-semibold'
+                    : 'surface-alt border text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                }`}
+              >
+                {lane}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Tier Rank Quick Filter */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--theme-border)]">
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filtrar por Tier">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">
+              Tier:
+            </span>
+            {ALL_TIERS.map((tier) => (
+              <button
+                key={tier}
+                type="button"
+                onClick={() => setSelectedTier(tier)}
+                className={`px-2.5 py-1 rounded text-xs font-semibold transition-colors ${
+                  selectedTier === tier
+                    ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)]'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-500/10'
+                }`}
+              >
+                {tier}
+              </button>
+            ))}
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Clique em qualquer {game.id === 'lol' ? 'campeão' : 'herói'} para abrir página completa com{' '}
+            <span className="font-semibold text-slate-700 dark:text-slate-200">
+              Builds & Path, Habilidades, Atributos e Lore
+            </span>
+          </p>
+        </div>
+      </div>
+
+      {/* Paginated Full Roster Table */}
+      <div className="surface-card rounded-xl border overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead className="surface-alt border-b border-[var(--theme-border)] text-xs text-slate-500 dark:text-slate-400">
+              <tr>
+                <th className="px-4 py-3 font-medium w-10">#</th>
+                <th className="px-3 py-3 font-medium">
+                  {game.id === 'lol' ? 'Campeão' : 'Herói'}
+                </th>
+                <th className="px-3 py-3 font-medium">Função Oficial (API)</th>
+                <th className="px-3 py-3 font-medium">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('tier')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <span>Tier</span>
+                    <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
+                <th className="px-3 py-3 font-medium text-right">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('winRate')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <span>Winrate</span>
+                    <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
+                <th className="px-3 py-3 font-medium text-right">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('pickRate')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <span>Pick %</span>
+                    <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
+                <th className="px-3 py-3 font-medium text-right hidden md:table-cell">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('kda')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <span>KDA</span>
+                    <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
+                <th className="px-3 py-3 font-medium text-right hidden xl:table-cell">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('avgDamage')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <span>Dano Médio</span>
+                    <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
+                <th className="px-3 py-3 font-medium text-right hidden lg:table-cell">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('matchesSampled')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <span>Partidas</span>
+                    <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
+                <th className="px-4 py-3 font-medium text-right">Página</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--theme-border)]">
+              {paginatedRows.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={10}
+                    className="px-5 py-10 text-center text-sm text-slate-500 dark:text-slate-400"
+                  >
+                    Nenhum personagem encontrado com os filtros atuais.
+                  </td>
+                </tr>
+              ) : (
+                paginatedRows.map((entry, idx) => {
+                  const globalRank = (safePage - 1) * PAGE_SIZE + idx + 1;
+                  const fnList = entry.functions?.length ? entry.functions : [entry.role];
+                  return (
+                    <tr
+                      key={entry.id}
+                      onClick={() => onSelectHero(entry)}
+                      className="hover:bg-slate-500/5 transition-colors cursor-pointer group"
+                    >
+                      <td className="px-4 py-3 font-mono-tabular text-xs text-slate-500 dark:text-slate-400">
+                        {globalRank}
+                      </td>
+                      <td className="px-3 py-3">
+                        <div className="flex items-center gap-3">
+                          <HeroPortrait
+                            gameId={game.id}
+                            assetKey={entry.assetKey}
+                            name={entry.name}
+                            portraitUrl={entry.portraitUrl}
+                            ddragonVersion={ddragonVersion}
+                            size="sm"
+                            hue={entry.avatarHue}
+                          />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-900 dark:text-slate-100 group-hover:underline leading-snug">
+                              {entry.name}
+                            </p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 leading-snug line-clamp-1 max-w-[220px]">
+                              {entry.subtitle}
+                            </p>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-3 py-3">
+                        <p className="text-xs font-medium text-slate-800 dark:text-slate-200 leading-snug">
+                          {fnList.join(' · ')}
+                        </p>
+                        {game.id === 'lol' && (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                            Rota:{' '}
+                            {(entry.lanes?.length
+                              ? entry.lanes
+                              : inferLolChampionLanes(entry.assetKey || entry.name, fnList)
+                            ).join(' / ')}
+                          </p>
+                        )}
+                      </td>
+                      <td className="px-3 py-3">
+                        <div className="inline-flex items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center justify-center min-w-8 px-1.5 py-0.5 rounded border font-display text-xs font-bold ${getTierColorClasses(entry.tier)}`}
+                          >
+                            {entry.tier}
+                          </span>
+                          {entry.tierScore !== undefined && (
+                            <span className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 hidden sm:inline">
+                              {entry.tierScore.toFixed(0)}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono-tabular">
+                        <span
+                          className={`font-semibold ${
+                            entry.winRate >= 51.5
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : entry.winRate < 48.5
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-slate-900 dark:text-slate-100'
+                          }`}
+                        >
+                          {entry.winRate.toFixed(1)}%
+                        </span>
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono-tabular text-slate-700 dark:text-slate-300">
+                        {entry.pickRate.toFixed(1)}%
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono-tabular text-slate-700 dark:text-slate-300 hidden md:table-cell">
+                        {entry.kda.toFixed(2)}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono-tabular text-slate-700 dark:text-slate-300 hidden xl:table-cell">
+                        <div>{entry.avgDamage.toLocaleString('pt-BR')}</div>
+                        {entry.accuracyPct !== undefined && entry.accuracyPct > 0 && (
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {entry.accuracyPct.toFixed(1)}% prec.
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono-tabular text-xs text-slate-600 dark:text-slate-400 hidden lg:table-cell">
+                        {entry.matchesSampled.toLocaleString('pt-BR')}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectHero(entry);
+                          }}
+                          className="text-xs font-semibold hover:underline whitespace-nowrap"
+                          style={{ color: 'var(--game-accent)' }}
+                        >
+                          Builds & Perfil
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Pagination Controls */}
+        <div className="px-4 py-3 border-t border-[var(--theme-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <p className="text-slate-500 dark:text-slate-400 font-mono-tabular">
+            Mostrando {rows.length === 0 ? 0 : showAll ? 1 : (safePage - 1) * PAGE_SIZE + 1}–
+            {showAll ? rows.length : Math.min(safePage * PAGE_SIZE, rows.length)} de {rows.length}{' '}
+            {game.id === 'lol' ? 'campeões (100% do elenco oficial Riot)' : 'heróis'} · Fonte: {activeProvider.shortName}
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {rows.length > PAGE_SIZE && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAll((v) => !v);
+                  setPage(1);
+                }}
+                className={`inline-flex items-center px-2.5 py-1.5 rounded-md border font-medium transition-colors whitespace-nowrap ${
+                  showAll
+                    ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)] border-transparent font-semibold'
+                    : 'surface-alt text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)]'
+                }`}
+              >
+                {showAll ? `Paginar (${PAGE_SIZE}/pág)` : `Mostrar todos (${rows.length})`}
+              </button>
+            )}
+            {!showAll && (
+              <>
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="surface-alt inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>Anterior</span>
+                </button>
+                <span className="px-2 font-mono-tabular text-slate-600 dark:text-slate-300">
+                  Página {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="surface-alt inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40"
+                >
+                  <span>Próxima</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

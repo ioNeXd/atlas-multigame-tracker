@@ -1,0 +1,6 @@
+{
+  "name": "AtlasGG",
+  "description": "Plataforma open-source de estatísticas competitivas multi-jogo para League of Legends, Deadlock e títulos conectados, com temas dinâmicos por jogo, múltiplas APIs e painel unificado sem login.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
