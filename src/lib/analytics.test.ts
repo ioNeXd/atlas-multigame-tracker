@@ -1,12 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ATLAS_VERSION, ATLAS_VERSION_LABEL } from './version';
+import {
+  TRANSLATION_KEYS,
+  REGISTERED_LOCALES,
+  generateLocaleFileSource,
+  getLocaleCompletion,
+  translate,
+} from '../i18n';
 import {
   aggregateLinkedAccountMetrics,
   applyPerspectiveToTierEntry,
   buildAccountScopedMatches,
   buildCatalogItemMap,
+  buildGameAccountIdentifier,
   buildLocalPlayerProfile,
   buildMatchMultiSeriesTimeline,
+  pickNextUnlinkedGameId,
+  splitRiotIdInput,
   calculateKda,
   calculatePerMinute,
   calculateWinrate,
@@ -1012,8 +1023,71 @@ test('buildAccountScopedMatches updates Sequência recente when switching profil
   assert.ok(dlComp.recentForm.length > 0);
 });
 
+test('Atlas exposes semantic version v0.3 and modular i18n registry with 100% EN & PT-BR coverage', () => {
+  assert.equal(ATLAS_VERSION, '0.3');
+  assert.equal(ATLAS_VERSION_LABEL, 'v0.3');
 
+  const codes = REGISTERED_LOCALES.map((l) => l.code);
+  assert.ok(codes.includes('pt-BR'));
+  assert.ok(codes.includes('en'));
 
+  for (const locale of REGISTERED_LOCALES) {
+    const completion = getLocaleCompletion(locale);
+    assert.equal(
+      completion.percent,
+      100,
+      `Built-in locale ${locale.code} must have 100% translation coverage`
+    );
+    assert.equal(completion.translated, TRANSLATION_KEYS.length);
+  }
 
+  // Exact translation, interpolation & live custom draft override
+  assert.equal(translate('en', 'sidebar.games'), 'Games');
+  assert.equal(translate('pt-BR', 'sidebar.games'), 'Jogos');
+  assert.equal(
+    translate('en', 'hub.manageAccountsBtn', { count: 2 }),
+    'Manage Accounts (2)'
+  );
+  assert.equal(
+    translate('pt-BR', 'hub.manageAccountsBtn', { count: 2 }),
+    'Gerenciar Contas (2)'
+  );
+  assert.equal(
+    translate('en', 'map.title', undefined, { 'map.title': 'Tablero Táctico' }),
+    'Tablero Táctico'
+  );
 
+  // Contributor single-file generator outputs valid TS containing every key
+  const generated = generateLocaleFileSource(
+    {
+      code: 'es',
+      name: 'Spanish',
+      nativeName: 'Español',
+      flagCode: 'es',
+      author: 'Community',
+    },
+    { 'map.title': 'Tablero Táctico' }
+  );
+  assert.ok(generated.includes("code: 'es'"));
+  assert.ok(generated.includes("'map.title': 'Tablero Táctico'"));
+  assert.ok(generated.includes("export const esLocale: LocaleDefinition"));
+});
 
+test('splitRiotIdInput, buildGameAccountIdentifier, and pickNextUnlinkedGameId power icon-based multi-game linking without manual Elo', () => {
+  assert.deepEqual(splitRiotIdInput('Faker#KR1', 'BR1'), { gameName: 'Faker', tagLine: 'KR1' });
+  assert.deepEqual(splitRiotIdInput('Brione', '#BR1'), { gameName: 'Brione', tagLine: 'BR1' });
+
+  const lolOk = buildGameAccountIdentifier('lol', { gameName: 'Brione', tagLine: '#BR1' });
+  assert.deepEqual(lolOk, { ok: true, identifier: 'Brione#BR1' });
+
+  const lolMissingTag = buildGameAccountIdentifier('lol', { gameName: 'Brione', tagLine: '' });
+  assert.equal(lolMissingTag.ok, false);
+
+  const dlOk = buildGameAccountIdentifier('deadlock', { identifier: '76561198012345678' });
+  assert.deepEqual(dlOk, { ok: true, identifier: '76561198012345678' });
+
+  // After linking LoL, automatically advance selection to unlinked Deadlock
+  assert.equal(pickNextUnlinkedGameId(['lol', 'deadlock'], ['lol'], 'lol'), 'deadlock');
+  // Once all games are linked, keep current game selected
+  assert.equal(pickNextUnlinkedGameId(['lol', 'deadlock'], ['lol', 'deadlock'], 'deadlock'), 'deadlock');
+});

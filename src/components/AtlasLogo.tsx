@@ -1,6 +1,9 @@
+import { ATLAS_VERSION_LABEL } from '../lib/version';
+
 interface AtlasLogoProps {
   size?: 'sm' | 'md' | 'lg';
   showWordmark?: boolean;
+  showVersion?: boolean;
   className?: string;
 }
 
@@ -13,6 +16,7 @@ const ICON_SIZES = {
 export function AtlasLogo({
   size = 'sm',
   showWordmark = true,
+  showVersion = true,
   className = '',
 }: AtlasLogoProps) {
   return (
@@ -62,10 +66,20 @@ export function AtlasLogo({
       </svg>
 
       {showWordmark && (
-        <span className="font-display font-bold tracking-tight text-slate-900 dark:text-white leading-none flex items-baseline">
+        <span className="font-display font-bold tracking-tight text-slate-900 dark:text-white leading-none flex items-baseline gap-1.5">
           <span className={size === 'lg' ? 'text-2xl' : size === 'md' ? 'text-lg' : 'text-base'}>
             Atlas
           </span>
+          {showVersion && (
+            <span
+              className={`font-mono-tabular font-semibold tracking-normal text-slate-500 dark:text-slate-400 ${
+                size === 'lg' ? 'text-xs' : 'text-[10px]'
+              }`}
+              title={`Atlas ${ATLAS_VERSION_LABEL}`}
+            >
+              {ATLAS_VERSION_LABEL}
+            </span>
+          )}
         </span>
       )}
     </span>

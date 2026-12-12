@@ -1,18 +1,26 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Menu, PanelLeftOpen } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Globe2, Menu, PanelLeftOpen } from 'lucide-react';
 import { AccountModal } from './components/AccountModal';
 import { AtlasHub } from './components/AtlasHub';
 import { AtlasLogo } from './components/AtlasLogo';
 import { CentralDashboard } from './components/CentralDashboard';
 import { GameHub } from './components/GameHub';
+import { LanguageFlag } from './components/LanguageFlag';
 import { Sidebar, type ActiveRoute } from './components/Sidebar';
+import { TranslationPanelModal } from './components/TranslationPanelModal';
+import { useI18n } from './i18n/I18nContext';
 import { resolveAccessibleThemeColors } from './lib/analytics';
 import {
   loadPersistedProfile,
   normalizeCookieProfile,
   savePersistedProfile,
 } from './lib/cookieStore';
-import { BUILTIN_GAMES, fetchLiveGameCatalog } from './lib/gameRegistry';
+import {
+  BUILTIN_GAMES,
+  fetchGamePlayerProfile,
+  fetchLiveGameCatalog,
+  searchGamePlayers,
+} from './lib/gameRegistry';
 import type {
   CookieProfile,
   GameAdapter,
@@ -39,14 +47,19 @@ const DEFAULT_DASHBOARD_PALETTE = {
 };
 
 export default function App() {
+  const { localeCode, locales, setLocaleCode, setPreviewCustomDraft, t } = useI18n();
   const [profile, setProfile] = useState<CookieProfile>(() => loadPersistedProfile());
   const [route, setRoute] = useState<ActiveRoute>({ type: 'hub' });
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [translationModalOpen, setTranslationModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
   const [desktopSidebarWidth, setDesktopSidebarWidth] = useState(256);
+  const [isSyncingProfileApi, setIsSyncingProfileApi] = useState(false);
 
   const normalizedProfile = useMemo(() => normalizeCookieProfile(profile), [profile]);
+  const latestProfileRef = useRef<CookieProfile>(normalizedProfile);
+  latestProfileRef.current = normalizedProfile;
   const profiles = normalizedProfile.profiles ?? [];
   const activeProfile = useMemo(
     () =>
@@ -281,6 +294,122 @@ export default function App() {
     );
   };
 
+  /**
+   * Re-runs live public APIs for every linked account in the active profile (plus catalog refresh)
+   * right after the user finishes configuring accounts/profiles in AccountModal.
+   */
+  const handleFinishAndSyncAccounts = useCallback(async () => {
+    const current = normalizeCookieProfile(latestProfileRef.current);
+    const currentProfiles = current.profiles ?? [];
+    const target =
+      currentProfiles.find((p) => p.id === current.activeProfileId) ?? currentProfiles[0] ?? null;
+
+    setIsSyncingProfileApi(true);
+    try {
+      // 1. Refresh game catalogs in parallel
+      const refreshedCatalogsPromise = Promise.all(
+        games.map(async (g) => {
+          const cat = await fetchLiveGameCatalog(g.id, true);
+          return [g.id, cat] as const;
+        })
+      );
+
+      // 2. Fetch live API stats (real rank, WR%, KDA, matches, playtime) for every linked account
+      if (target && target.linkedAccounts.length > 0) {
+        const updatedMap = new Map<string, Partial<LinkedAccount>>();
+
+        await Promise.all(
+          target.linkedAccounts.map(async (acc) => {
+            try {
+              let lookupId = acc.identifier.replace(/^steam:/i, '').trim();
+              if (acc.gameId === 'deadlock' && !/^\d+$/.test(lookupId)) {
+                const hits = await searchGamePlayers('deadlock', lookupId);
+                if (hits[0]?.id) {
+                  lookupId = hits[0].id;
+                }
+              }
+
+              const livePlayer = await fetchGamePlayerProfile(acc.gameId, lookupId, {
+                name: acc.identifier,
+              });
+
+              if (livePlayer) {
+                const hours =
+                  livePlayer.totalPlaytimeSeconds > 0
+                    ? Number((livePlayer.totalPlaytimeSeconds / 3600).toFixed(1))
+                    : acc.hoursPlayed30d;
+                updatedMap.set(acc.id, {
+                  region: livePlayer.region || acc.region,
+                  rankLabel: livePlayer.rankLabel || 'Unranked',
+                  lpOrRating: livePlayer.lpOrRating || 'API',
+                  winRate:
+                    Number.isFinite(livePlayer.winRate) && livePlayer.totalMatches > 0
+                      ? Number(livePlayer.winRate.toFixed(1))
+                      : acc.winRate,
+                  avgKda:
+                    Number.isFinite(livePlayer.avgKda) && livePlayer.totalMatches > 0
+                      ? Number(livePlayer.avgKda.toFixed(2))
+                      : acc.avgKda,
+                  recentMatchesCount:
+                    livePlayer.totalMatches > 0
+                      ? livePlayer.totalMatches
+                      : acc.recentMatchesCount,
+                  hoursPlayed30d: hours,
+                });
+              } else if (
+                acc.rankLabel.includes('Sincronizando') ||
+                acc.rankLabel.includes('Syncing')
+              ) {
+                updatedMap.set(acc.id, {
+                  rankLabel: acc.gameId === 'lol' ? 'Unranked (API)' : 'Unranked (API)',
+                  lpOrRating: 'API',
+                });
+              }
+            } catch {
+              if (
+                acc.rankLabel.includes('Sincronizando') ||
+                acc.rankLabel.includes('Syncing')
+              ) {
+                updatedMap.set(acc.id, {
+                  rankLabel: 'API Ready',
+                  lpOrRating: 'API',
+                });
+              }
+            }
+          })
+        );
+
+        if (updatedMap.size > 0) {
+          setProfile((prev) => {
+            const norm = normalizeCookieProfile(prev);
+            const nextProfiles = (norm.profiles ?? []).map((p) => {
+              if (p.id !== target.id) return p;
+              return {
+                ...p,
+                linkedAccounts: p.linkedAccounts.map((acc) => {
+                  const patch = updatedMap.get(acc.id);
+                  return patch ? { ...acc, ...patch } : acc;
+                }),
+              };
+            });
+            return normalizeCookieProfile({ ...norm, profiles: nextProfiles });
+          });
+        }
+      }
+
+      const refreshedEntries = await refreshedCatalogsPromise;
+      setLiveCatalogs((prev) => {
+        const next = { ...prev };
+        for (const [id, cat] of refreshedEntries) {
+          if (cat) next[id] = cat;
+        }
+        return next;
+      });
+    } finally {
+      setIsSyncingProfileApi(false);
+    }
+  }, [games]);
+
   const handleExportProfileJson = () => {
     const blob = new Blob([JSON.stringify(normalizedProfile, null, 2)], {
       type: 'application/json',
@@ -312,14 +441,16 @@ export default function App() {
     }
   };
 
-  const topNavItems: Array<{ label: string; target: ActiveRoute; active: boolean }> = [
-    { label: 'Hub Atlas', target: { type: 'hub' }, active: route.type === 'hub' },
+  const topNavItems: Array<{ id: string; label: string; target: ActiveRoute; active: boolean }> = [
+    { id: 'hub', label: t('nav.hub'), target: { type: 'hub' }, active: route.type === 'hub' },
     {
-      label: 'Painel Unificado',
+      id: 'dashboard',
+      label: t('nav.dashboard'),
       target: { type: 'dashboard' },
       active: route.type === 'dashboard',
     },
     ...games.map((g) => ({
+      id: g.id,
       label: g.name,
       target: { type: 'game', gameId: g.id } as ActiveRoute,
       active: route.type === 'game' && route.gameId === g.id,
@@ -371,7 +502,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              aria-label="Abrir menu de jogos"
+              aria-label={t('nav.openMenu')}
               className="lg:hidden flex h-10 w-10 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-500/10 dark:text-slate-300"
             >
               <Menu className="h-5 w-5" />
@@ -380,8 +511,8 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setDesktopSidebarCollapsed(false)}
-                aria-label="Expandir painel lateral"
-                title="Expandir painel lateral"
+                aria-label={t('nav.expandSidebar')}
+                title={t('nav.expandSidebar')}
                 className="hidden lg:flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-500/10 dark:text-slate-300 transition-colors"
               >
                 <PanelLeftOpen className="h-4 w-4" />
@@ -390,7 +521,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setRoute({ type: 'hub' })}
-              aria-label="Atlas — Ir para o Hub"
+              aria-label="Atlas — Hub"
               className="whitespace-nowrap shrink-0 hover:opacity-90 transition-opacity"
             >
               <AtlasLogo size="sm" />
@@ -404,7 +535,7 @@ export default function App() {
           >
             {topNavItems.map((item) => (
               <button
-                key={item.label}
+                key={item.id}
                 type="button"
                 onClick={() => setRoute(item.target)}
                 className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
@@ -418,8 +549,48 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: 1 Primary CTA */}
-          <div className="shrink-0">
+          {/* Zone 3: Language Flags + Translation Studio + Primary CTA */}
+          <div className="flex items-center gap-2 shrink-0">
+            <div
+              className="hidden sm:inline-flex items-center gap-0.5 p-0.5 rounded-lg border border-[var(--theme-border)] surface-card"
+              role="group"
+              aria-label={t('nav.language')}
+            >
+              {locales.map((loc) => {
+                const active = loc.code === localeCode;
+                return (
+                  <button
+                    key={loc.code}
+                    type="button"
+                    aria-pressed={active}
+                    title={`${loc.nativeName} (${loc.code})`}
+                    aria-label={`Switch language to ${loc.nativeName}`}
+                    onClick={() => {
+                      setPreviewCustomDraft(false);
+                      setLocaleCode(loc.code);
+                    }}
+                    className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                      active
+                        ? 'bg-[var(--game-accent-soft)] text-slate-900 dark:text-white font-semibold'
+                        : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white opacity-75 hover:opacity-100'
+                    }`}
+                  >
+                    <LanguageFlag flagCode={loc.flagCode} className="h-3.5 w-5" />
+                    <span className="hidden xl:inline">{loc.code === 'pt-BR' ? 'PT' : loc.code.toUpperCase()}</span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => setTranslationModalOpen(true)}
+                title={t('translations.title')}
+                aria-label={t('nav.translations')}
+                className="inline-flex items-center justify-center p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-500/10 transition-colors border-l border-[var(--theme-border)] ml-0.5 pl-2"
+              >
+                <Globe2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={() => setAccountModalOpen(true)}
@@ -429,7 +600,7 @@ export default function App() {
                 color: 'var(--game-accent-fg)',
               }}
             >
-              Vincular Conta
+              {t('nav.linkAccount')}
             </button>
           </div>
         </div>
@@ -448,6 +619,7 @@ export default function App() {
           themeMode={normalizedProfile.themeMode}
           onToggleThemeMode={handleToggleThemeMode}
           onOpenAccountModal={() => setAccountModalOpen(true)}
+          onOpenTranslationModal={() => setTranslationModalOpen(true)}
           mobileOpen={mobileMenuOpen}
           onCloseMobile={() => setMobileMenuOpen(false)}
           desktopCollapsed={desktopSidebarCollapsed}
@@ -501,24 +673,36 @@ export default function App() {
         style={{ borderColor: 'var(--theme-border)' }}
       >
         <div className="max-w-[1600px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
-          <p>
-            Atlas · Código aberto sob licença MIT · APIs públicas oficiais sem necessidade de API keys · Não afiliado à Riot Games ou Valve
-          </p>
+          <p>{t('nav.footerCopy')}</p>
           <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => setTranslationModalOpen(true)}
+              className="hover:text-slate-900 dark:hover:text-slate-200 transition-colors"
+            >
+              {t('nav.translations')}
+            </button>
             <button
               type="button"
               onClick={() => setAccountModalOpen(true)}
               className="hover:text-slate-900 dark:hover:text-slate-200 transition-colors"
             >
-              Sincronizar PC ↔ Celular & Cookies
+              {t('nav.footerSync')}
             </button>
           </div>
         </div>
       </footer>
 
+      <TranslationPanelModal
+        open={translationModalOpen}
+        onClose={() => setTranslationModalOpen(false)}
+      />
+
       <AccountModal
         open={accountModalOpen}
         onClose={() => setAccountModalOpen(false)}
+        onFinishAndSync={handleFinishAndSyncAccounts}
+        isSyncingApi={isSyncingProfileApi}
         profile={normalizedProfile}
         games={games}
         accounts={activeAccounts}

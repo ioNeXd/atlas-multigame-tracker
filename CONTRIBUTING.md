@@ -1,85 +1,114 @@
-# Contribuindo com o Atlas
+# Contributing to Atlas
 
-Obrigado pelo interesse em contribuir com o **Atlas**! Este projeto é open-source sob a licença MIT e toda ajuda — desde correções de bugs e ajustes de balanceamento/mapa até suporte a novos jogos — é muito bem-vinda.
+Thank you for your interest in contributing to **Atlas**! This project is open-source under the MIT License, and contributions of all kinds — bug fixes, map precision improvements, new language translations, and new game adapters — are welcome.
 
 ---
 
-## Como Começar
+## Getting Started
 
-1. **Faça um fork** deste repositório na sua conta do GitHub.
-2. **Clone** o seu fork localmente:
+1. **Fork** this repository on GitHub.
+2. **Clone** your fork locally:
    ```bash
-   git clone https://github.com/SEU-USUARIO/atlas.git
+   git clone https://github.com/YOUR-USERNAME/atlas.git
    cd atlas
    ```
-3. **Instale as dependências**:
+3. **Install dependencies**:
    ```bash
    npm install
    ```
-4. **Crie uma branch descritiva** a partir da `main`:
+4. **Create a feature or fix branch** from `main`:
    ```bash
-   git checkout -b feat/sua-melhoria
-   # ou
-   git checkout -b fix/descricao-do-bug
+   git checkout -b feat/your-improvement
+   # or
+   git checkout -b fix/issue-description
    ```
-5. **Rode localmente**:
+5. **Run locally**:
    ```bash
    npm run dev
    ```
 
 ---
 
-## Adicionando um Novo Jogo
+## Adding a New Language (i18n)
 
-O Atlas usa uma arquitetura orientada a registro para facilitar a entrada de novos títulos competitivos:
+Atlas was designed so anyone can add a new language by editing or adding **a single file**:
 
-1. Defina um novo `GameAdapter` em `src/lib/gameRegistry.ts` contendo:
-   - Identidade visual acessível (paleta `dark` e `light` com contraste mínimo WCAG AA).
-   - Terminologia do jogo (`characterLabel`, `resourceLabel`, `platformHint`, etc.).
-   - Lista de APIs públicas em `apiProviders`.
-   - Estruturas e dimensões reais para o Mapa Tático.
-2. Caso o jogo precise de proxy para APIs públicas, adicione o endpoint normalizado em `server.ts` com cache em memória.
-3. Adicione testes unitários em `src/lib/analytics.test.ts` cobrindo tier list, escalas e mapeamentos do novo jogo.
+### Option A — Use the Built-in Translation Studio (Easiest)
+1. Run Atlas and click the **Translations** icon next to the language flags in the top bar (or sidebar).
+2. Browse all English (`en`) and Portuguese (`pt-BR`) phrases side-by-side and type your translations directly in the **New Translation** column.
+3. Click **Preview Live** to test your translation immediately across the entire site.
+4. Enter your locale metadata (e.g., code `es`, name `Spanish`, native name `Español`) and click **Download `.ts` File** (or **Copy `.ts` Code**).
+5. Save the downloaded file as `src/i18n/locales/<code>.ts` (for example `src/i18n/locales/es.ts`).
+6. Register it in `src/i18n/index.ts` by importing it and adding it to `REGISTERED_LOCALES`:
+   ```ts
+   import { esLocale } from './locales/es';
+
+   export const REGISTERED_LOCALES: LocaleDefinition[] = [
+     ptBRLocale,
+     enLocale,
+     esLocale,
+   ];
+   ```
+
+### Option B — Manual File Creation
+1. Copy `src/i18n/locales/en.ts` to `src/i18n/locales/<your-code>.ts`.
+2. Translate the string values (keep placeholder tokens like `{count}` or `{game}` intact).
+3. Register the exported `LocaleDefinition` in `src/i18n/index.ts`.
 
 ---
 
-## Padrões de Qualidade e Checklist de PR
+## Adding a New Game
 
-Antes de abrir um Pull Request, garanta que:
+Atlas uses a registry-first architecture (`src/lib/gameRegistry.ts`):
 
-- [ ] Os testes unitários passam sem falhas:
+1. Add a new `GameAdapter` entry to `BUILTIN_GAMES` with:
+   - Accessible `dark` and `light` palettes (WCAG AA compliant).
+   - Game-specific terminology (`characterLabel`, `resourceLabel`, `platformHint`, etc.).
+   - Public API provider definitions in `apiProviders`.
+   - Tactical map configuration and objective timers.
+2. Add a crisp SVG launcher emblem in `src/components/GameIcons.tsx`.
+3. Add a pure vector SVG map under `src/components/maps/` and wire any public API proxy endpoints in `server.ts`.
+4. Add unit tests in `src/lib/analytics.test.ts`.
+
+---
+
+## Pull Request Checklist
+
+Before opening a Pull Request, please verify:
+
+- [ ] Unit tests pass:
   ```bash
   npx tsx --test src/lib/analytics.test.ts
   ```
-- [ ] Não há erros de tipagem TypeScript:
+- [ ] TypeScript checks pass with zero errors:
   ```bash
   npm run lint
   ```
-- [ ] O build de produção compila sem erros:
+- [ ] Production build succeeds:
   ```bash
   npm run build
   ```
-- [ ] A interface está em **Português do Brasil (PT-BR)** e funciona bem tanto no tema **Escuro** quanto no **Claro**.
-- [ ] Nenhuma chave secreta, conta pessoal ou dado sensível foi commitado (o app deve sempre iniciar zerado, sem perfis pré-vinculados).
+- [ ] New UI text uses `useI18n()` keys and works cleanly in both **Dark** and **Light** themes.
+- [ ] No private API keys, personal accounts, or pre-seeded demo profiles are committed.
 
 ---
 
-## Padrão de Commits
+## Commit Convention
 
-Recomendamos usar mensagens claras seguindo [Conventional Commits](https://www.conventionalcommits.org/):
+We recommend [Conventional Commits](https://www.conventionalcommits.org/):
 
-- `feat: adiciona suporte ao mapa tático de Valorant`
-- `fix: corrige posição dos santuários no mapa do Deadlock`
-- `docs: atualiza instruções de instalação no README`
-- `test: adiciona cobertura para sincronização de perfis via cookie`
+- `feat(i18n): add Spanish (es) community translation`
+- `feat(map): add vector lane markers for Deadlock Midtown`
+- `fix(lol): update jungle camp respawn timer`
+- `docs: clarify local setup instructions in README`
 
 ---
 
-## Reportando Bugs ou Sugerindo Melhorias
+## Reporting Bugs or Suggesting Features
 
-Abra uma **Issue** descrevendo:
-- O comportamento esperado vs. o comportamento atual.
-- Passos para reproduzir (incluindo jogo, aba e navegador).
-- Capturas de tela, se aplicável.
+Open a GitHub **Issue** with:
+- Expected behavior vs. actual behavior.
+- Clear steps to reproduce (including active game, tab, and browser).
+- Screenshots if relevant.
 
-Ao contribuir, você concorda que suas contribuições serão licenciadas sob a [Licença MIT](./LICENSE).
+By contributing, you agree that your contributions will be licensed under the [MIT License](./LICENSE).

@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpDown,
   ChevronLeft,
   ChevronRight,
-  Info,
   Search,
 } from 'lucide-react';
 import { applyPerspectiveToTierEntry, inferLolChampionLanes, TIER_ORDER } from '../lib/analytics';
@@ -64,6 +64,7 @@ export function TierListView({
   const [sortAsc, setSortAsc] = useState(false);
   const [page, setPage] = useState(1);
   const [showAll, setShowAll] = useState(false);
+  const [formulaTooltipOpen, setFormulaTooltipOpen] = useState(false);
 
   const sourceHeroes = liveCatalog?.heroes?.length ? liveCatalog.heroes : game.tierList;
 
@@ -172,42 +173,7 @@ export function TierListView({
 
   return (
     <div className="space-y-5">
-      {/* Transparent Formula & Official API Context Bar */}
-      <div className="surface-card rounded-xl border p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex items-start gap-2.5 min-w-0">
-          <Info
-            className="h-4 w-4 shrink-0 mt-0.5"
-            style={{ color: 'var(--game-accent)' }}
-            aria-hidden="true"
-          />
-          <div className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            <span className="font-semibold text-slate-900 dark:text-slate-100">
-              Tier List Oficial ({sourceHeroes.length} {game.id === 'lol' ? 'campeões' : 'heróis'}) ·
-              Escala S+ até F:
-            </span>{' '}
-            Calculado via Winrate com suavização Bayesiana (52%), Pickrate (26%) e eficiência KDA
-            (22%) padronizados por Z-Score. As funções exibidas vêm diretamente da API oficial (
-            {game.id === 'lol' ? 'tags do Riot Data Dragon' : 'hero_type e tags da Deadlock API'}).
-          </div>
-        </div>
-        <div className="flex items-center gap-1.5 font-mono-tabular text-[11px] shrink-0 flex-wrap">
-          {(['S+', 'S', 'A', 'B', 'C', 'D', 'F'] as TierRank[]).map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => setSelectedTier((prev) => (prev === t ? 'Todos' : t))}
-              className={`px-2 py-0.5 rounded border font-semibold transition-opacity ${getTierColorClasses(t)} ${
-                selectedTier !== 'Todos' && selectedTier !== t ? 'opacity-40' : 'opacity-100'
-              }`}
-              title={`Filtrar Tier ${t} (${tierDistribution[t]} personagens)`}
-            >
-              {t}: {tierDistribution[t]}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Filters Toolbar */}
+      {/* Filters Toolbar (Função, Rota, Tier + Hoverable Formula Exclamation Tooltip) */}
       <div className="surface-card rounded-xl border p-4 space-y-3">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           {/* Official API Function Filter */}
@@ -270,31 +236,93 @@ export function TierListView({
           </div>
         )}
 
-        {/* Tier Rank Quick Filter */}
+        {/* Tier Rank Quick Filter + Hidden Formula Hover Tooltip (!) */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--theme-border)]">
-          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filtrar por Tier">
-            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filtrar por Tier">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-0.5">
               Tier:
             </span>
-            {ALL_TIERS.map((tier) => (
+            {ALL_TIERS.map((tier) => {
+              const isAll = tier === 'Todos';
+              const isSelected = selectedTier === tier;
+              const count = isAll ? sourceHeroes.length : tierDistribution[tier];
+              return (
+                <button
+                  key={tier}
+                  type="button"
+                  onClick={() =>
+                    setSelectedTier((prev) => (!isAll && prev === tier ? 'Todos' : tier))
+                  }
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-xs font-semibold transition-all font-mono-tabular ${
+                    isSelected
+                      ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)] border-transparent shadow-xs'
+                      : isAll
+                        ? 'surface-alt border text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                        : `${getTierColorClasses(tier)} ${
+                            selectedTier !== 'Todos' ? 'opacity-50 hover:opacity-100' : 'opacity-100'
+                          }`
+                  }`}
+                  title={
+                    isAll
+                      ? `Mostrar todos (${sourceHeroes.length})`
+                      : `Filtrar Tier ${tier} (${count} ${game.id === 'lol' ? 'campeões' : 'heróis'})`
+                  }
+                >
+                  <span>{tier}</span>
+                  {!isAll && (
+                    <span className="text-[10px] opacity-80">{count}</span>
+                  )}
+                </button>
+              );
+            })}
+
+            {/* Exclamation Tooltip Trigger explaining Tier List calculation on hover/focus */}
+            <div
+              className="relative inline-flex items-center ml-1"
+              onMouseEnter={() => setFormulaTooltipOpen(true)}
+              onMouseLeave={() => setFormulaTooltipOpen(false)}
+            >
               <button
-                key={tier}
                 type="button"
-                onClick={() => setSelectedTier(tier)}
-                className={`px-2.5 py-1 rounded text-xs font-semibold transition-colors ${
-                  selectedTier === tier
-                    ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)]'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-500/10'
-                }`}
+                onClick={() => setFormulaTooltipOpen((v) => !v)}
+                onFocus={() => setFormulaTooltipOpen(true)}
+                onBlur={() => setFormulaTooltipOpen(false)}
+                aria-label="Como a Tier List é calculada"
+                aria-expanded={formulaTooltipOpen}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-[var(--theme-border)] surface-alt text-slate-500 hover:text-[var(--game-accent)] hover:border-[var(--game-accent)] transition-colors"
               >
-                {tier}
+                <AlertCircle className="h-3.5 w-3.5" />
               </button>
-            ))}
+
+              {formulaTooltipOpen && (
+                <div
+                  role="tooltip"
+                  className="absolute left-0 sm:left-1/2 sm:-translate-x-1/2 bottom-full mb-2.5 z-40 w-72 sm:w-80 rounded-xl border border-slate-700/90 bg-slate-950/96 p-3.5 text-left shadow-2xl text-xs text-slate-300 leading-relaxed pointer-events-none"
+                >
+                  <p className="font-semibold text-white mb-1">
+                    Cálculo da Tier List ({sourceHeroes.length}{' '}
+                    {game.id === 'lol' ? 'campeões' : 'heróis'} · S+ até F)
+                  </p>
+                  <p>
+                    Calculado via Winrate com suavização Bayesiana (52%), Pickrate (26%) e
+                    eficiência KDA (22%) padronizados por Z-Score.
+                  </p>
+                  <p className="mt-1.5 text-[11px] text-slate-400">
+                    Funções oficiais carregadas direto da API (
+                    {game.id === 'lol'
+                      ? 'tags do Riot Data Dragon'
+                      : 'hero_type e tags da Deadlock API'}
+                    ).
+                  </p>
+                </div>
+              )}
+            </div>
           </div>
+
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Clique em qualquer {game.id === 'lol' ? 'campeão' : 'herói'} para abrir página completa com{' '}
+            Clique em qualquer {game.id === 'lol' ? 'campeão' : 'herói'} para abrir{' '}
             <span className="font-semibold text-slate-700 dark:text-slate-200">
-              Builds & Path, Habilidades, Atributos e Lore
+              Builds &amp; Path, Habilidades, Atributos e Lore
             </span>
           </p>
         </div>

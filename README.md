@@ -1,112 +1,130 @@
 # Atlas
 
-**Atlas** é um ecossistema competitivo multi-jogo de código aberto para análise de meta, builds, mapas táticos em escala real, histórico de partidas, tendências de desempenho e comparação entre perfis de amigos — sem exigir conta própria ou chaves de API pagas.
+**Atlas** (`v0.1`) is an open-source, multi-game competitive analytics platform for meta tracking, builds, real-scale SVG tactical planning, match history, performance trends, and friend profile comparisons — with zero sign-up required and zero paid API keys.
 
-Atualmente suporta nativamente **League of Legends (Patch 26.24)** e **Deadlock**, construído sobre uma arquitetura extensível baseada em registro de jogos (`gameRegistry.ts`) que permite plugar novos jogos competitivos de forma modular.
-
----
-
-## Principais Recursos
-
-- **Hub Atlas & Painel Unificado**: cruze horas jogadas, taxa de vitória ponderada, KDA médio, dano/min, giro econômico e sequência recente entre todos os jogos vinculados em um único painel.
-- **Perfis Salvos no Cookie (Principal + Amigos)**: crie múltiplos perfis no navegador (seu perfil principal e perfis de amigos/squad), alterne entre eles sem conflitar contas, compare o desempenho relativo entre você e seus amigos e sincronize entre PC e celular via link `#sync=` ou JSON.
-- **Tier Lists & Estatísticas ao Vivo**: cálculo de tier com suavização bayesiana (`S+` até `F`), seleção de múltiplas APIs públicas (Riot Data Dragon, CommunityDragon, Deadlock API, Assets API) e página detalhada de cada Campeão/Herói.
-- **Builds, Runas & Ordem de Habilidades**:
-  - **League of Legends**: página visual de Runas Reforjadas (2026) com fragmentos de atributos oficiais da API, loja organizada por categoria real (`Iniciais & Selva`, `Básicos`, `Botas`, `Épicos`, `Lendários`, `Consumíveis`), Feitiços de Invocador com valores numéricos e alcance em unidades do jogo, além de ordem de habilidades em modo linha única ou grade de 4 linhas.
-  - **Deadlock**: detalhes completos das habilidades com melhorias `T1`, `T2` e `T3`, escalamento por Espírito/Arma/Vitalidade, cópia rápida do **ID da Build** para a área de transferência e itens categorizados.
-- **Mapa Tático Interativo em Escala Real**:
-  - Zoom com roda do mouse travado no canvas, medição de alcance oficial de habilidades (linha, cone, investida, área) nas unidades reais de cada mapa.
-  - **League of Legends**: Summoner's Rift com Nexus, Inibidores, Torres, Dragões, Barão, Arauto/Vastilarvas e temporizadores atualizados de campos da selva.
-  - **Deadlock**: mapa oficial com Patrono unificado (Fases 1 e 2), Santuários, Walkers, Guardians, Mid Boss, Túneis Mid e Subterrâneo.
-- **Tema Adaptativo (Claro & Escuro)**: a paleta da interface se adapta dinamicamente ao jogo selecionado mantendo contraste acessível (WCAG AA).
+Atlas natively supports **League of Legends (Patch 26.24)** and **Deadlock**, built on a modular game-adapter registry (`src/lib/gameRegistry.ts`) and a pluggable community translation system (`src/i18n/`) so contributors can add new games or new languages with minimal boilerplate.
 
 ---
 
-## Stack Tecnológica
+## Key Features
+
+- **Atlas Hub & Unified Dashboard**: Cross-reference playtime, weighted win rate, average KDA, damage/min, economy/min, and recent match streaks across all linked games in one unified dashboard.
+- **Browser Cookie Profiles (Main + Friends)**: Create separate profiles for yourself (`Main`) and your squad (`Friends`), switch cleanly without account conflicts, compare your relative stats against friends, and sync between desktop and mobile via `#sync=` URLs or JSON export.
+- **Live Tier Lists & Multi-API Perspectives**: Bayesian-smoothed tier rankings (`S+` to `F`), selectable public API sources (Riot Data Dragon, CommunityDragon, Deadlock Assets API, Deadlock Analytics API), and full Champion/Hero detail pages.
+- **Builds, Runes & Ability Leveling**:
+  - **League of Legends**: Authentic 2026 Runes Reforged page with official API stat shards, in-game shop categorization (`Starter & Jungle`, `Basic`, `Boots`, `Epic`, `Legendary`, `Consumables`), Summoner Spells with numeric effects & exact range units, and single-row or 4-row skill order views.
+  - **Deadlock**: Full ability details with `T1`, `T2`, and `T3` upgrade tiers, Spirit/Weapon/Vitality scaling, one-click **Build ID** clipboard copy, and categorized items.
+- **Pure SVG Tactical Board & Unified Game HUD**:
+  - **Zero-blur vector maps** at any zoom level (`1x`–`4x`) with mouse-wheel zoom locked cleanly to the canvas.
+  - **Single unified workspace** combining drawing tools (Pen, Arrow, Text, Eraser), draggable Champion/Hero tokens, official ability range projections (`Line`, `Cone`, `Dash`, `Area`) at exact in-game scale, toggleable structures/jungle/tunnel layers, and live objective timers in one compact game-style HUD.
+  - **League of Legends**: Summoner's Rift SVG (`14870 × 14870` units) with Nexus, Inhibitors, Turrets, Dragon/Baron/Grubs pits, and Patch 26.24 jungle camp timers.
+  - **Deadlock**: Midtown SVG with Amber Hand & Sapphire Flame bases, 3 official lanes (York, Broadway, Greenwich), unified Patron (Phase 1 & 2), 4 flanking Shrines, Walkers, Guardians, Mid-Boss temple, and crisp vector Mid/Underground tunnels.
+- **Built-in Multilingual System & Translation Studio**:
+  - Instant flag switcher (**Português (BR)** / **English**) plus an in-app **Translation Studio** listing every UI phrase side-by-side so anyone can preview a new language live and export a ready-to-PR `.ts` locale file.
+- **Adaptive Dual-Theme UI (Dark & Light)**: Automatically adapts the interface palette to the active game while maintaining WCAG AA contrast.
+
+---
+
+## Tech Stack
 
 - **Frontend**: React 19, TypeScript, Vite 8, Tailwind CSS v4, Lucide Icons, Recharts
-- **Backend / Proxy de APIs**: Express + TypeScript (`server.ts`) com cache em memória e normalização de APIs públicas
-- **Testes**: Node Test Runner (`node:test`) via `tsx`
-- **Persistência**: Cookies do navegador (`atlas_profile_v2`) + `localStorage` + exportação/importação JSON e hash `#sync=`
+- **Backend / API Proxy**: Express + TypeScript (`server.ts`) with in-memory TTL caching and public API normalization
+- **Testing**: Node Test Runner (`node:test`) via `tsx`
+- **Persistence**: Browser Cookies (`atlas_profile_v2`) + `localStorage` + portable `#sync=` links & JSON backup
 
 ---
 
-## APIs Públicas Utilizadas
+## Public APIs Used
 
-O Atlas consome APIs públicas gratuitas e não requer configuração de chaves privadas para rodar localmente:
+Atlas consumes free public APIs and works out of the box with no private API keys:
 
-| Jogo | Fontes Públicas |
+| Game | Public Data Sources |
 | :--- | :--- |
 | **League of Legends** | Riot Data Dragon (`ddragon.leagueoflegends.com`), CommunityDragon (`raw.communitydragon.org`) |
 | **Deadlock** | Deadlock Assets API (`assets.deadlock-api.com`), Deadlock Analytics API (`api.deadlock-api.com`), Steam News API |
 
 ---
 
-## Como Rodar Localmente
+## Local Development
 
-### Pré-requisitos
+### Prerequisites
 
 - **Node.js** 20+
 - **npm** 10+
 
-### Instalação e Execução
+### Setup & Run
 
 ```bash
-# 1. Clone o repositório
-git clone https://github.com/SEU-USUARIO/atlas.git
+# 1. Clone the repository
+git clone https://github.com/YOUR-USERNAME/atlas.git
 cd atlas
 
-# 2. Instale as dependências
+# 2. Install dependencies
 npm install
 
-# 3. (Opcional) Copie as variáveis de ambiente de exemplo
+# 3. (Optional) Copy environment template
 cp .env.example .env
 
-# 4. Inicie o servidor de desenvolvimento (Express + Vite na porta 3000)
+# 4. Start the development server (Express + Vite on port 3000)
 npm run dev
 ```
 
-Acesse `http://localhost:3000` no navegador. O site inicia completamente zerado — basta clicar em **Vincular Conta** para criar seu Perfil Principal ou adicionar perfis de amigos.
+Open `http://localhost:3000` in your browser. Atlas starts completely empty (0 pre-linked accounts) — click **Link Account** to create your Main profile or add friend profiles.
 
 ---
 
-## Scripts Disponíveis
+## Available Scripts
 
 ```bash
-npm run dev          # Inicia Express + Vite em modo desenvolvimento (porta 3000)
-npm run build        # Gera o bundle de produção em dist/
-npm run lint         # Executa verificação de tipos TypeScript (tsc --noEmit)
-npx tsx --test src/lib/analytics.test.ts  # Executa a suíte de testes unitários
+npm run dev                               # Start Express + Vite dev server (port 3000)
+npm run build                             # Build production bundle to dist/
+npm run lint                              # Run TypeScript type check (tsc --noEmit)
+npx tsx --test src/lib/analytics.test.ts  # Run unit test suite
 ```
 
 ---
 
-## Estrutura do Projeto
+## Project Structure
 
 ```text
-├── server.ts                  # Servidor Express + proxy/cache das APIs de LoL e Deadlock
+├── server.ts                          # Express server + public API proxy/cache (LoL & Deadlock)
 ├── src/
-│   ├── App.tsx                # Roteamento principal, tema dinâmico e gestão de perfis
-│   ├── components/            # Componentes React (Hub, Painel Unificado, Mapa Tático, Tier List, Runas, etc.)
+│   ├── App.tsx                        # Main shell, dynamic theming, profiles & i18n wiring
+│   ├── i18n/
+│   │   ├── types.ts                   # Strictly typed translation keys & locale metadata
+│   │   ├── index.ts                   # Locale registry, translate() & .ts template exporter
+│   │   ├── I18nContext.tsx            # React language provider & live custom-draft preview
+│   │   └── locales/
+│   │       ├── en.ts                  # English (base canonical dictionary)
+│   │       └── pt-BR.ts               # Brazilian Portuguese dictionary
+│   ├── components/
+│   │   ├── maps/
+│   │   │   ├── LolSvgMap.tsx          # Zero-blur vector Summoner's Rift SVG
+│   │   │   └── DeadlockSvgMap.tsx     # Zero-blur vector Deadlock Midtown SVG
+│   │   ├── TacticalMapView.tsx        # Unified SVG tactical board + game HUD
+│   │   ├── TranslationPanelModal.tsx  # Community Translation Studio (view/edit/export locales)
+│   │   ├── GameIcons.tsx              # Vector game launcher emblems
+│   │   └── ...                        # Hub, Unified Dashboard, Tier List, Runes, Items, etc.
 │   └── lib/
-│       ├── types.ts           # Contratos TypeScript compartilhados
-│       ├── gameRegistry.ts    # Registro extensível de jogos e adaptadores
-│       ├── analytics.ts       # Funções puras de cálculo (tierlist, KDA, mapas, perfis)
-│       ├── cookieStore.ts     # Persistência em cookie/localStorage e link #sync=
-│       └── analytics.test.ts  # Testes unitários da lógica de domínio
-├── AGENTS.md                  # Diretrizes técnicas para agentes de IA e contribuidores
-├── CONTRIBUTING.md            # Guia de contribuição
-└── LICENSE                    # Licença MIT
+│       ├── version.ts                 # Centralized Atlas version (v0.1)
+│       ├── types.ts                   # Shared TypeScript interfaces
+│       ├── gameRegistry.ts            # Modular game adapter registry
+│       ├── analytics.ts               # Pure domain calculations (tiers, KDA, map scales, profiles)
+│       ├── cookieStore.ts             # Cookie/localStorage persistence & #sync= links
+│       └── analytics.test.ts          # Unit tests for domain logic & i18n
+├── AGENTS.md                          # Engineering & AI agent guidelines
+├── CONTRIBUTING.md                    # Open-source contribution & translation guide
+└── LICENSE                            # MIT License
 ```
 
 ---
 
-## Como Contribuir
+## Contributing & Translations
 
-Contribuições são muito bem-vindas! Leia o arquivo [CONTRIBUTING.md](./CONTRIBUTING.md) para entender o fluxo de pull requests, padrões de código e como adicionar um novo jogo ao registro do Atlas.
+Contributions are welcome — whether fixing bugs, improving map geometry, adding a new game, or translating Atlas into your language! See [CONTRIBUTING.md](./CONTRIBUTING.md) for the full guide.
 
 ---
 
-## Licença
+## License
 
-Distribuído sob a licença **MIT**. Veja [LICENSE](./LICENSE) para mais informações.
+Distributed under the **MIT License**. See [LICENSE](./LICENSE) for details.

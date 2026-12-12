@@ -15,6 +15,7 @@ import {
   getSupportedGamesSummary,
 } from '../lib/analytics';
 import type { GameAdapter, LinkedAccount } from '../lib/types';
+import { useI18n } from '../i18n/I18nContext';
 import { AtlasLogo } from './AtlasLogo';
 import { RankEmblem } from './GameAssets';
 
@@ -33,6 +34,7 @@ export function AtlasHub({
   onOpenUnifiedDashboard,
   onOpenAccountModal,
 }: AtlasHubProps) {
+  const { t } = useI18n();
   const [searchQuery, setSearchQuery] = useState('');
 
   const gamesSummary = useMemo(
@@ -83,23 +85,19 @@ export function AtlasHub({
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
               <AtlasLogo size="lg" />
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Hub Competitivo Open-Source · {gamesSummary.totalGames} jogos integrados ·{' '}
-                {gamesSummary.totalPublicApis} APIs públicas oficiais
+                {t('hub.kicker', {
+                  games: gamesSummary.totalGames,
+                  apis: gamesSummary.totalPublicApis,
+                })}
               </span>
             </div>
 
             <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white leading-tight">
-              Todas as suas estatísticas competitivas, builds e rankings em um único lugar.
+              {t('hub.headline')}
             </h1>
 
             <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 leading-relaxed">
-              O Atlas conecta-se diretamente às APIs públicas oficiais dos jogos para entregar tier
-              lists por função, itens detalhados, mapa tático interativo, notas de atualização e um{' '}
-              <strong className="font-semibold text-slate-900 dark:text-white">
-                Painel Unificado
-              </strong>{' '}
-              que cruza seu desempenho entre todos os jogos vinculados — sem login e sem precisar de
-              chaves de API.
+              {t('hub.description')}
             </p>
 
             {/* Primary Hub Actions */}
@@ -114,7 +112,7 @@ export function AtlasHub({
                 }}
               >
                 <LayoutDashboard className="h-4 w-4" />
-                <span>Abrir Painel Unificado</span>
+                <span>{t('hub.openDashboard')}</span>
                 <ArrowRight className="h-4 w-4" />
               </button>
 
@@ -126,8 +124,8 @@ export function AtlasHub({
                 <UserPlus className="h-4 w-4" />
                 <span>
                   {accounts.length > 0
-                    ? `Gerenciar Contas (${accounts.length})`
-                    : 'Vincular Conta (Riot / Steam)'}
+                    ? t('hub.manageAccountsBtn', { count: accounts.length })
+                    : t('hub.linkAccountBtn')}
                 </span>
               </button>
             </div>
@@ -139,7 +137,7 @@ export function AtlasHub({
               htmlFor="atlas-hub-search"
               className="block text-xs font-medium text-slate-500 dark:text-slate-400"
             >
-              Busca rápida por jogo, Riot ID ou Steam ID
+              {t('hub.searchLabel')}
             </label>
             <div className="relative">
               <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
@@ -148,7 +146,7 @@ export function AtlasHub({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Ex: League of Legends, Deadlock, SeuNome#BR1..."
+                placeholder={t('hub.searchPlaceholder')}
                 className="surface-alt w-full h-11 pl-10 pr-4 rounded-lg border text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[var(--game-accent)]"
               />
             </div>
@@ -285,15 +283,17 @@ export function AtlasHub({
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
           <div>
             <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">
-              Jogos suportados pelo Atlas
+              {t('hub.supportedGamesTitle')}
             </h2>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-              Catálogo modular alimentado pelo registro de adaptadores — ao entrar em um jogo, toda
-              a interface assume a paleta oficial e as APIs dele.
+              {t('hub.supportedGamesSubtitle')}
             </p>
           </div>
           <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400 whitespace-nowrap">
-            {gamesSummary.totalGames} títulos ativos · {gamesSummary.totalPublicApis} APIs conectadas
+            {t('hub.activeTitlesCount', {
+              games: gamesSummary.totalGames,
+              apis: gamesSummary.totalPublicApis,
+            })}
           </span>
         </div>
 
@@ -346,19 +346,19 @@ export function AtlasHub({
                   <div className="space-y-4">
                     <div className="grid grid-cols-3 gap-3 text-center">
                       <div className="surface-alt rounded-lg border px-3 py-2.5">
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">APIs Oficiais</p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('hub.officialApis')}</p>
                         <p className="font-mono-tabular text-base font-bold text-slate-900 dark:text-white mt-0.5">
                           {game.apiProviders.length}
                         </p>
                       </div>
                       <div className="surface-alt rounded-lg border px-3 py-2.5">
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">Slots de Itens</p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('hub.itemSlots')}</p>
                         <p className="font-mono-tabular text-base font-bold text-slate-900 dark:text-white mt-0.5">
                           {game.itemSlotCount}
                         </p>
                       </div>
                       <div className="surface-alt rounded-lg border px-3 py-2.5">
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">Formato</p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">{t('hub.format')}</p>
                         <p className="font-mono-tabular text-base font-bold text-slate-900 dark:text-white mt-0.5">
                           {game.teamSize}v{game.teamSize}
                         </p>
@@ -389,15 +389,14 @@ export function AtlasHub({
                       </div>
                     ) : (
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Nenhuma conta vinculada neste jogo ainda. Você pode explorar Tier List,
-                        Itens, Builds, Mapa Tático e Notas de Patch livremente.
+                        {t('hub.noLinkedInGame')}
                       </p>
                     )}
                   </div>
 
                   <div className="flex items-center justify-between gap-3 pt-3 border-t border-[var(--theme-border)]">
                     <span className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                      Tema dinâmico: {game.theme.paletteName}
+                      {t('hub.dynamicTheme')}: {game.theme.paletteName}
                     </span>
                     <button
                       type="button"
@@ -408,7 +407,7 @@ export function AtlasHub({
                         color: '#0B0F17',
                       }}
                     >
-                      <span>Abrir {game.shortName}</span>
+                      <span>{t('hub.openGame', { shortName: game.shortName })}</span>
                       <ArrowRight className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -423,10 +422,10 @@ export function AtlasHub({
       <section className="space-y-4">
         <div>
           <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-            Por que vincular suas contas no Atlas?
+            {t('hub.whyLinkTitle')}
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            Entenda como o site funciona e o que é desbloqueado instantaneamente no seu navegador.
+            {t('hub.whyLinkSubtitle')}
           </p>
         </div>
 
@@ -436,17 +435,15 @@ export function AtlasHub({
               <div className="flex items-center gap-2.5 text-slate-900 dark:text-white">
                 <Cookie className="h-5 w-5 shrink-0" style={{ color: 'var(--game-accent)' }} />
                 <h3 className="font-display text-base font-semibold">
-                  Sem cadastro, salvo no cookie
+                  {t('hub.benefit1Title')}
                 </h3>
               </div>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Não pedimos e-mail nem senha. Basta adicionar seu Riot ID ou Steam ID para que o
-                Atlas lembre todas as suas contas entre sessões — com link portátil para sincronizar
-                PC e celular.
+                {t('hub.benefit1Body')}
               </p>
             </div>
             <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 pt-2 border-t border-[var(--theme-border)]">
-              100% compatível com hospedagem gratuita e código aberto
+              {t('hub.benefit1Footer')}
             </p>
           </div>
 
@@ -455,16 +452,15 @@ export function AtlasHub({
               <div className="flex items-center gap-2.5 text-slate-900 dark:text-white">
                 <Layers className="h-5 w-5 shrink-0" style={{ color: 'var(--game-accent)' }} />
                 <h3 className="font-display text-base font-semibold">
-                  Painel Unificado entre jogos
+                  {t('hub.benefit2Title')}
                 </h3>
               </div>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Veja em um só painel suas horas por jogo, dano médio, giro econômico (Ouro/Almas),
-                posição estimada no ranking mundial e em qual jogo você se destaca em porcentagem.
+                {t('hub.benefit2Body')}
               </p>
             </div>
             <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 pt-2 border-t border-[var(--theme-border)]">
-              Comparação direta normalizada entre jogos diferentes
+              {t('hub.benefit2Footer')}
             </p>
           </div>
 
@@ -473,18 +469,17 @@ export function AtlasHub({
               <div className="flex items-center gap-2.5 text-slate-900 dark:text-white">
                 <Compass className="h-5 w-5 shrink-0" style={{ color: 'var(--game-accent)' }} />
                 <h3 className="font-display text-base font-semibold">
-                  Múltiplas perspectivas de API
+                  {t('hub.benefit3Title')}
                 </h3>
               </div>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Quando um jogo oferece mais de uma API pública, o Atlas seleciona automaticamente a
-                melhor e permite alternar entre fontes oficiais e comunitárias com um clique.
+                {t('hub.benefit3Body')}
               </p>
             </div>
             <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 pt-2 border-t border-[var(--theme-border)]">
               <span className="inline-flex items-center gap-1">
                 <Sparkles className="h-3 w-3" />
-                Tema visual adaptado dinamicamente à paleta de cada jogo
+                {t('hub.benefit3Footer')}
               </span>
             </p>
           </div>

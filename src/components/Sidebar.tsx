@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Compass,
   Crown,
+  Globe2,
   LayoutDashboard,
   Moon,
   PanelLeftClose,
@@ -13,9 +14,12 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useI18n } from '../i18n/I18nContext';
 import { computeProfileSummary } from '../lib/analytics';
 import type { GameAdapter, LinkedAccount, PlayerProfileGroup } from '../lib/types';
 import { AtlasLogo } from './AtlasLogo';
+import { GameIcon } from './GameIcons';
+import { LanguageFlag } from './LanguageFlag';
 
 export type ActiveRoute =
   | { type: 'hub' }
@@ -33,6 +37,7 @@ interface SidebarProps {
   themeMode: 'dark' | 'light';
   onToggleThemeMode: () => void;
   onOpenAccountModal: () => void;
+  onOpenTranslationModal: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   desktopCollapsed: boolean;
@@ -52,6 +57,7 @@ export function Sidebar({
   themeMode,
   onToggleThemeMode,
   onOpenAccountModal,
+  onOpenTranslationModal,
   mobileOpen,
   onCloseMobile,
   desktopCollapsed,
@@ -59,6 +65,7 @@ export function Sidebar({
   desktopWidth,
   onResizeDesktopWidth,
 }: SidebarProps) {
+  const { localeCode, locales, setLocaleCode, setPreviewCustomDraft, t } = useI18n();
   const [isDraggingResize, setIsDraggingResize] = useState(false);
 
   const profileSummaries = useMemo(
@@ -104,7 +111,7 @@ export function Sidebar({
             <AtlasLogo size="sm" />
           </span>
           <span className="hidden lg:inline text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            Navegação
+            {t('sidebar.navigation')}
           </span>
           <button
             type="button"
@@ -117,8 +124,8 @@ export function Sidebar({
           <button
             type="button"
             onClick={onToggleDesktopCollapse}
-            title="Recolher menu lateral"
-            aria-label="Recolher menu lateral"
+            title={t('sidebar.collapse')}
+            aria-label={t('sidebar.collapse')}
             className="hidden lg:flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-500/10 transition-colors"
           >
             <PanelLeftClose className="h-4 w-4" />
@@ -128,7 +135,7 @@ export function Sidebar({
         {/* Section 1: Visão Geral */}
         <div className="space-y-1">
           <p className="px-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            Geral
+            {t('sidebar.general')}
           </p>
           <button
             type="button"
@@ -140,7 +147,7 @@ export function Sidebar({
             }`}
           >
             <Compass className="h-4 w-4 shrink-0" />
-            <span className="truncate">Hub Atlas</span>
+            <span className="truncate">{t('nav.hub')}</span>
           </button>
 
           <button
@@ -153,14 +160,14 @@ export function Sidebar({
             }`}
           >
             <LayoutDashboard className="h-4 w-4 shrink-0" />
-            <span className="truncate">Painel Unificado</span>
+            <span className="truncate">{t('nav.dashboard')}</span>
           </button>
         </div>
 
         {/* Section 2: Jogos */}
         <div className="space-y-1">
           <p className="px-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            Jogos ({games.length})
+            {t('sidebar.games')} ({games.length})
           </p>
           {games.map((g) => {
             const active = route.type === 'game' && route.gameId === g.id;
@@ -176,16 +183,12 @@ export function Sidebar({
                 }`}
               >
                 <span className="flex items-center gap-2.5 min-w-0">
-                  <span
-                    className="h-5 w-5 rounded flex items-center justify-center text-[10px] font-bold shrink-0 border"
-                    style={{
-                      backgroundColor: `${g.theme.accent}1f`,
-                      borderColor: `${g.theme.accent}55`,
-                      color: g.theme.accent,
-                    }}
-                  >
-                    {g.shortName.slice(0, 2).toUpperCase()}
-                  </span>
+                  <GameIcon
+                    gameId={g.id}
+                    shortName={g.shortName}
+                    accentColor={g.theme.accent}
+                    className="h-5 w-5"
+                  />
                   <span className="truncate">{g.name}</span>
                 </span>
                 <span className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
@@ -201,7 +204,7 @@ export function Sidebar({
           <div className="px-2.5 flex items-center justify-between">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
               <Users className="h-3 w-3" />
-              <span>Perfis ({profiles.length})</span>
+              <span>{t('sidebar.profiles')} ({profiles.length})</span>
             </p>
             <button
               type="button"
@@ -226,7 +229,7 @@ export function Sidebar({
               }}
               className="w-full px-3 py-2.5 rounded-lg border border-dashed border-slate-400/50 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 text-left transition-colors"
             >
-              + Criar perfil (Principal ou Amigo)
+              {t('sidebar.createProfileCta')}
             </button>
           ) : (
             <div className="space-y-1.5">
@@ -297,7 +300,7 @@ export function Sidebar({
         <div className="space-y-2">
           <div className="px-2.5 flex items-center justify-between">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">
-              Contas ({accounts.length})
+              {t('sidebar.accounts')} ({accounts.length})
             </p>
             <button
               type="button"
@@ -321,7 +324,9 @@ export function Sidebar({
               }}
               className="w-full px-3 py-2.5 rounded-lg border border-dashed border-slate-400/50 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 text-left transition-colors"
             >
-              {activeProfile ? `+ Vincular conta a ${activeProfile.name}` : '+ Vincular minha primeira conta'}
+              {activeProfile
+                ? t('sidebar.linkAccountTo', { name: activeProfile.name })
+                : t('sidebar.linkFirstAccountCta')}
             </button>
           ) : (
             <div className="space-y-1.5">
@@ -351,11 +356,50 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Bottom Theme Toggle (Dual Theme Parity) */}
+      {/* Bottom Language Flags + Translation Studio + Theme Toggle */}
       <div
         className="pt-4 border-t space-y-2"
         style={{ borderColor: 'var(--theme-border)' }}
       >
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1 flex-1" role="group" aria-label={t('sidebar.languageLabel')}>
+            {locales.map((loc) => {
+              const active = loc.code === localeCode;
+              return (
+                <button
+                  key={loc.code}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    setPreviewCustomDraft(false);
+                    setLocaleCode(loc.code);
+                  }}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg border text-[11px] font-medium transition-colors ${
+                    active
+                      ? 'border-[var(--game-accent)] bg-[var(--game-accent-soft)] text-slate-900 dark:text-white font-semibold'
+                      : 'surface-alt border-[var(--theme-border)] text-slate-600 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-600'
+                  }`}
+                >
+                  <LanguageFlag flagCode={loc.flagCode} className="h-3 w-4.5" />
+                  <span>{loc.code === 'pt-BR' ? 'PT-BR' : loc.code.toUpperCase()}</span>
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              onOpenTranslationModal();
+              onCloseMobile();
+            }}
+            title={t('sidebar.openTranslations')}
+            aria-label={t('sidebar.openTranslations')}
+            className="surface-alt p-1.5 rounded-lg border border-[var(--theme-border)] text-slate-500 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white hover:border-[var(--game-accent)] transition-colors shrink-0"
+          >
+            <Globe2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
         <button
           type="button"
           onClick={onToggleThemeMode}
@@ -368,9 +412,9 @@ export function Sidebar({
             ) : (
               <Sun className="h-3.5 w-3.5 text-amber-500" />
             )}
-            <span>{themeMode === 'dark' ? 'Modo Escuro' : 'Modo Claro'}</span>
+            <span>{themeMode === 'dark' ? t('sidebar.darkMode') : t('sidebar.lightMode')}</span>
           </span>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">Alternar</span>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">{t('sidebar.toggleTheme')}</span>
         </button>
       </div>
     </div>

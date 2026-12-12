@@ -3226,6 +3226,79 @@ export function buildAccountScopedMatches(
   return map;
 }
 
+/**
+ * Splits a pasted Riot ID (`Faker#KR1`) into clean Game Name + Tag parts,
+ * or keeps separate user inputs sanitized (stripping leading `#` from tag).
+ */
+export function splitRiotIdInput(
+  rawName: string,
+  rawTag: string = ''
+): { gameName: string; tagLine: string } {
+  const trimmedName = rawName.trim();
+  const cleanExplicitTag = rawTag.trim().replace(/^#+/, '');
+  if (trimmedName.includes('#')) {
+    const [left, ...rest] = trimmedName.split('#');
+    const embeddedTag = rest.join('').trim().replace(/^#+/, '');
+    return {
+      gameName: left.trim(),
+      tagLine: embeddedTag || cleanExplicitTag,
+    };
+  }
+  return {
+    gameName: trimmedName,
+    tagLine: cleanExplicitTag,
+  };
+}
+
+/**
+ * Builds the canonical account identifier for each game without requiring any manual Elo input.
+ */
+export function buildGameAccountIdentifier(
+  gameId: string,
+  fields: { gameName?: string; tagLine?: string; identifier?: string }
+): { ok: true; identifier: string } | { ok: false; error: string } {
+  if (gameId === 'lol') {
+    const { gameName, tagLine } = splitRiotIdInput(
+      fields.gameName ?? fields.identifier ?? '',
+      fields.tagLine ?? ''
+    );
+    if (!gameName) {
+      return { ok: false, error: 'Informe o nome da conta Riot.' };
+    }
+    if (!tagLine) {
+      return { ok: false, error: 'Informe a hashtag (Tag) da conta, ex: BR1 ou KR1.' };
+    }
+    return { ok: true, identifier: `${gameName}#${tagLine}` };
+  }
+
+  const clean = (fields.identifier ?? fields.gameName ?? '').trim();
+  if (!clean) {
+    return {
+      ok: false,
+      error:
+        gameId === 'deadlock'
+          ? 'Informe o Steam ID ou Nick da conta Deadlock.'
+          : 'Informe o identificador da conta para vincular.',
+    };
+  }
+  return { ok: true, identifier: clean };
+}
+
+/**
+ * Picks the next game in the registry that does not yet have a linked account in the active profile.
+ */
+export function pickNextUnlinkedGameId(
+  gameIds: string[],
+  linkedGameIds: string[],
+  currentGameId: string
+): string {
+  const linkedSet = new Set(linkedGameIds);
+  const nextUnlinked = gameIds.find((id) => id !== currentGameId && !linkedSet.has(id));
+  if (nextUnlinked) return nextUnlinked;
+  const anyUnlinked = gameIds.find((id) => !linkedSet.has(id));
+  return anyUnlinked ?? currentGameId;
+}
+
 
 
 

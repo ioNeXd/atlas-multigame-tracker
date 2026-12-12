@@ -53,6 +53,7 @@ import type {
   MatchRecord,
   PlayerProfileGroup,
 } from '../lib/types';
+import { useI18n } from '../i18n/I18nContext';
 import { HeroPortrait, ItemBuildRow, RankEmblem } from './GameAssets';
 
 interface CentralDashboardProps {
@@ -249,6 +250,7 @@ export function CentralDashboard({
   onSelectGame,
   onOpenAccountModal,
 }: CentralDashboardProps) {
+  const { t } = useI18n();
   const [range, setRange] = useState<'7d' | '30d'>('30d');
   const [compareChartType, setCompareChartType] = useState<'radar' | 'bar'>('radar');
   const [matchGameFilter, setMatchGameFilter] = useState<string>('all');
@@ -435,11 +437,10 @@ export function CentralDashboard({
           </div>
           <div className="space-y-2">
             <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">
-              {activeProfile ? `Painel Unificado · ${activeProfile.name}` : 'Painel Unificado'}
+              {activeProfile ? `${t('dashboard.title')} · ${activeProfile.name}` : t('dashboard.title')}
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              Vincule pelo menos uma conta (Riot ID ou Steam ID) para cruzar horas jogadas,
-              dano médio, giro econômico, ranking e comparar seu desempenho com seus amigos.
+              {t('dashboard.emptyDescription')}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-3">
@@ -453,7 +454,7 @@ export function CentralDashboard({
               }}
             >
               <UserPlus className="h-4 w-4" />
-              <span>{activeProfile ? 'Vincular Conta neste Perfil' : 'Vincular Minha Conta'}</span>
+              <span>{activeProfile ? t('dashboard.linkToProfile') : t('dashboard.linkMyAccount')}</span>
             </button>
             {profiles.length > 1 && (
               <button
@@ -464,7 +465,7 @@ export function CentralDashboard({
                 }}
                 className="surface-alt px-4 py-2.5 rounded-lg border text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)]"
               >
-                Voltar para Perfil com Contas
+                {t('dashboard.backToProfileWithAccounts')}
               </button>
             )}
           </div>

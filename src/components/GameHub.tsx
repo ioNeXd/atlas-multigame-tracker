@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, Clock, Database, RefreshCw } from 'lucide-react';
+import { useI18n } from '../i18n/I18nContext';
 import { rankApiProviders } from '../lib/analytics';
 import { fetchLiveGameCatalog, syncLiveGameMetadata } from '../lib/gameRegistry';
 import type {
@@ -52,6 +53,7 @@ export function GameHub({
   onOpenAccountModal,
   onAddAccount,
 }: GameHubProps) {
+  const { t } = useI18n();
   // Default tab is the user's Profile & Matches tab ("aba dele do usuario que vem padrão")
   const [activeTab, setActiveTab] = useState<GameSubTab>('profile');
   const [selectedHeroState, setSelectedHeroState] = useState<{
@@ -236,7 +238,7 @@ export function GameHub({
               >
                 <span className="inline-flex items-center gap-1 pl-2 pr-1.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 border-r border-[var(--theme-border)] mr-0.5 select-none whitespace-nowrap">
                   <Database className="h-3 w-3 shrink-0" style={{ color: 'var(--game-accent)' }} aria-hidden="true" />
-                  <span>APIs</span>
+                  <span>{t('game.apisLabel')}</span>
                 </span>
                 {rankedProviders.map((provider) => {
                   const isSelected = provider.id === activeProvider?.id;
@@ -278,7 +280,7 @@ export function GameHub({
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold surface-card border text-slate-800 dark:text-slate-100 hover:border-[var(--game-accent)] transition-colors whitespace-nowrap disabled:opacity-60"
               >
                 <RefreshCw className={`h-3 w-3 ${syncing ? 'animate-spin' : ''}`} />
-                <span>{syncing ? 'Sincronizando...' : 'Sincronizar'}</span>
+                <span>{syncing ? t('game.syncing') : t('game.syncNow')}</span>
               </button>
             </div>
           </section>
@@ -291,13 +293,13 @@ export function GameHub({
             <div className="flex items-center gap-1 overflow-x-auto pb-px">
               {(
                 [
-                  { id: 'profile', label: 'Perfil & Partidas' },
-                  { id: 'tierlist', label: 'Tier List (S+ a F)' },
-                  { id: 'ranking', label: 'Ranking & Ao Vivo' },
-                  { id: 'items', label: `Itens da API${itemCount ? ` (${itemCount})` : ''}` },
-                  { id: 'draft', label: 'Draft & Counters' },
-                  { id: 'map', label: 'Mapa Tático & Timers' },
-                  { id: 'patches', label: 'Patches & Notícias' },
+                  { id: 'profile', label: t('game.tab.profile') },
+                  { id: 'tierlist', label: t('game.tab.tierlist') },
+                  { id: 'ranking', label: t('game.tab.ranking') },
+                  { id: 'items', label: `${t('game.tab.items')}${itemCount ? ` (${itemCount})` : ''}` },
+                  { id: 'draft', label: t('game.tab.draft') },
+                  { id: 'map', label: t('game.tab.map') },
+                  { id: 'patches', label: t('game.tab.patches') },
                 ] as const
               ).map((tab) => {
                 const active = activeTab === tab.id;
