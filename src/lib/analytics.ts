@@ -3299,6 +3299,58 @@ export function pickNextUnlinkedGameId(
   return anyUnlinked ?? currentGameId;
 }
 
+export interface PaginatedSlice<T> {
+  items: T[];
+  page: number;
+  pageSize: number;
+  totalItems: number;
+  totalPages: number;
+  startIndex: number;
+  endIndex: number;
+}
+
+/**
+ * Pure pagination helper used across full-roster pickers and searchable drawers.
+ */
+export function paginateItems<T>(
+  items: readonly T[],
+  requestedPage: number,
+  pageSize: number
+): PaginatedSlice<T> {
+  const safePageSize = Math.max(1, Math.floor(pageSize));
+  const totalItems = items.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / safePageSize));
+  const page = Math.min(totalPages, Math.max(1, Math.floor(requestedPage || 1)));
+  const startIndex = (page - 1) * safePageSize;
+  const endIndex = Math.min(totalItems, startIndex + safePageSize);
+  return {
+    items: items.slice(startIndex, endIndex),
+    page,
+    pageSize: safePageSize,
+    totalItems,
+    totalPages,
+    startIndex,
+    endIndex,
+  };
+}
+
+/**
+ * Computes an exact pixel square side length for the tactical map stage so SVG geometry
+ * and HTML unit tokens remain 100% locked together even when drawers shrink the viewport.
+ */
+export function computeSquareStageSize(
+  availableWidth: number,
+  availableHeight: number,
+  minSize = 240
+): number {
+  const safeW = Number.isFinite(availableWidth) ? Math.max(0, availableWidth) : 0;
+  const safeH = Number.isFinite(availableHeight) ? Math.max(0, availableHeight) : 0;
+  const fitted = Math.floor(Math.min(safeW, safeH));
+  if (fitted <= 0) return minSize;
+  return Math.max(minSize, fitted);
+}
+
+
 
 
 

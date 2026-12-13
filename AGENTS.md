@@ -10,7 +10,9 @@ This file documents the architecture, invariants, versioning rules, and verifica
 - **Versioning (`src/lib/version.ts` & `package.json`)**:
   - Current version starts at **`0.1`** (`ATLAS_VERSION = '0.1'`, displayed next to the Atlas logo).
   - For every small/non-major feature update or fix requested by the maintainer, increment the minor version (`0.1` -> `0.2`, `0.3`, etc.) in `src/lib/version.ts` and `package.json`. Only bump the major digit (`1.0`, `2.0`) when explicitly requested.
-- **Runtime**: Express server (`server.ts`) mounting `vite.middlewares` in dev mode on port `3000` (`npm run dev` runs `tsx server.ts`). Never mount Express inside `vite.config.ts`.
+- **Runtime & Hybrid Hosting (`server.ts` + `src/lib/gameApiEngine.ts`)**:
+  - Dev & Node Server mode (Render, Railway, Cloud Run): Express server (`server.ts`) mounts `vite.middlewares` in dev on port `3000` (`npm run dev`), or serves `dist/` in production (`npm run start:prod`) with `/api/health` and optional `CORS_ORIGIN`. Never mount Express inside `vite.config.ts`.
+  - 100% Static mode (GitHub Pages): All game API normalization lives in the isomorphic `src/lib/gameApiEngine.ts`. `src/lib/gameRegistry.ts` queries `/api/*` first when a server is present and automatically falls back to (or starts directly in, when `VITE_STATIC_MODE=true`) direct CORS-open browser requests. Static public assets (e.g. `maps/*.json`) must always resolve through `resolveStaticAssetUrl(..., import.meta.env.BASE_URL)`.
 - **Frontend Stack**: React 19 + TypeScript + Tailwind CSS v4 (`@import "tailwindcss";` with `@custom-variant dark` in `src/index.css`). Avoid heavy inline style hacks or separate CSS files.
 
 ---

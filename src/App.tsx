@@ -39,10 +39,10 @@ const DEFAULT_DASHBOARD_PALETTE = {
     border: '#1E293B',
   },
   light: {
-    canvas: '#F6F7F9',
-    surface: '#FFFFFF',
-    surfaceAlt: '#F1F4F8',
-    border: '#E2E8F0',
+    canvas: '#E6EEF8',
+    surface: '#F4F8FD',
+    surfaceAlt: '#DAE6F5',
+    border: '#B9CCE4',
   },
 };
 

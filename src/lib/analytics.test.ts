@@ -2,6 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ATLAS_VERSION, ATLAS_VERSION_LABEL } from './version';
 import {
+  isBrowserCorsHost,
+  isJsonContentType,
+  resolveApiEndpointUrl,
+  resolveStaticAssetUrl,
+  shouldUseStaticClientFirst,
+} from './runtimeMode';
+import {
   TRANSLATION_KEYS,
   REGISTERED_LOCALES,
   generateLocaleFileSource,
@@ -32,6 +39,7 @@ import {
   computePlayerPlayHabits,
   computeProfileSummary,
   computeRosterTiers,
+  computeSquareStageSize,
   computeTrueMapRadiusPct,
   computeZoomedTooltipPosition,
   detectTurningPoints,
@@ -48,6 +56,7 @@ import {
   inferLolChampionLanes,
   mapZScoreToTier,
   DEADLOCK_MAP_DIAMETER_METERS,
+  paginateItems,
   parsePatchBalanceChanges,
   projectDeadlockObjectivePosition,
   projectDeadlockWorldCoords,
@@ -1023,9 +1032,9 @@ test('buildAccountScopedMatches updates Sequência recente when switching profil
   assert.ok(dlComp.recentForm.length > 0);
 });
 
-test('Atlas exposes semantic version v0.5 and modular i18n registry with 100% EN & PT-BR coverage', () => {
-  assert.equal(ATLAS_VERSION, '0.5');
-  assert.equal(ATLAS_VERSION_LABEL, 'v0.5');
+test('Atlas exposes semantic version v0.7 and modular i18n registry with 100% EN & PT-BR coverage', () => {
+  assert.equal(ATLAS_VERSION, '0.7');
+  assert.equal(ATLAS_VERSION_LABEL, 'v0.7');
 
   const codes = REGISTERED_LOCALES.map((l) => l.code);
   assert.ok(codes.includes('pt-BR'));
@@ -1091,3 +1100,106 @@ test('splitRiotIdInput, buildGameAccountIdentifier, and pickNextUnlinkedGameId p
   // Once all games are linked, keep current game selected
   assert.equal(pickNextUnlinkedGameId(['lol', 'deadlock'], ['lol', 'deadlock'], 'deadlock'), 'deadlock');
 });
+
+test('runtimeMode resolves GitHub Pages subpaths, remote server origins, static-first detection, and CORS hosts', () => {
+  // Static asset path resolution across root, GitHub Pages subpath, and relative ./ builds
+  assert.equal(resolveStaticAssetUrl('maps/lol-rift.json', '/'), '/maps/lol-rift.json');
+  assert.equal(resolveStaticAssetUrl('/maps/lol-rift.json', '/atlas/'), '/atlas/maps/lol-rift.json');
+  assert.equal(resolveStaticAssetUrl('maps/deadlock-surface.json', './'), './maps/deadlock-surface.json');
+  assert.equal(resolveStaticAssetUrl('maps/deadlock-surface.json', '/atlas'), '/atlas/maps/deadlock-surface.json');
+
+  // API endpoint resolution for same-origin Express vs remote Render/Cloud Run origin
+  assert.equal(resolveApiEndpointUrl('/api/games/lol/catalog'), '/api/games/lol/catalog');
+  assert.equal(
+    resolveApiEndpointUrl('/api/games/lol/catalog', 'https://atlas.onrender.com/'),
+    'https://atlas.onrender.com/api/games/lol/catalog'
+  );
+
+  // Static-first mode enabled on build:gh-pages unless an explicit remote API origin is provided
+  assert.equal(shouldUseStaticClientFirst({ staticMode: 'true' }), true);
+  assert.equal(shouldUseStaticClientFirst({ staticMode: 'false' }), false);
+  assert.equal(shouldUseStaticClientFirst({}), false);
+  assert.equal(
+    shouldUseStaticClientFirst({ staticMode: 'true', apiBaseUrl: 'https://atlas.onrender.com' }),
+    false
+  );
+
+  // JSON vs HTML 404 detection (prevents parsing static host HTML fallbacks as API JSON)
+  assert.equal(isJsonContentType('application/json; charset=utf-8'), true);
+  assert.equal(isJsonContentType('application/problem+json'), true);
+  assert.equal(isJsonContentType('text/html; charset=utf-8'), false);
+  assert.equal(isJsonContentType(null), false);
+
+  // Browser CORS-safe public hosts vs server-only hosts
+  assert.equal(isBrowserCorsHost('ddragon.leagueoflegends.com'), true);
+  assert.equal(isBrowserCorsHost('raw.communitydragon.org'), true);
+  assert.equal(isBrowserCorsHost('api.deadlock-api.com'), true);
+  assert.equal(isBrowserCorsHost('api.steampowered.com'), false);
+  assert.equal(isBrowserCorsHost('store.steampowered.com'), false);
+});
+
+test('paginateItems covers complete game rosters (173 LoL champions, 44 Deadlock heroes) with boundary clamping', () => {
+  const lolRoster = Array.from({ length: 173 }, (_, i) => `Champ-${i + 1}`);
+  const page1 = paginateItems(lolRoster, 1, 24);
+  assert.equal(page1.totalItems, 173);
+  assert.equal(page1.totalPages, 8);
+  assert.equal(page1.items.length, 24);
+  assert.equal(page1.startIndex, 0);
+  assert.equal(page1.endIndex, 24);
+
+  const lastPage = paginateItems(lolRoster, 99, 24);
+  assert.equal(lastPage.page, 8);
+  assert.equal(lastPage.items.length, 5);
+  assert.equal(lastPage.startIndex, 168);
+  assert.equal(lastPage.endIndex, 173);
+  assert.equal(lastPage.items[4], 'Champ-173');
+
+  const empty = paginateItems([], 2, 24);
+  assert.equal(empty.page, 1);
+  assert.equal(empty.totalPages, 1);
+  assert.equal(empty.items.length, 0);
+});
+
+test('computeSquareStageSize locks tactical map stage to a 1:1 pixel square when drawers shrink width', () => {
+  // Full viewport with no drawers open: height limits square side
+  assert.equal(computeSquareStageSize(1180, 740, 240), 740);
+  // Both left (300px) and right (336px) drawers open: width shrinks below height, stage stays strictly square
+  assert.equal(computeSquareStageSize(544, 740, 240), 544);
+  // Respects minimum stage floor on narrow viewports
+  assert.equal(computeSquareStageSize(180, 500, 240), 240);
+});
+
+test('LoL and Deadlock Light Modes invert their dark game color identities (cool blue for LoL, warm amber-brown for Deadlock)', () => {
+  const parseRgb = (hex: string) => ({
+    r: parseInt(hex.slice(1, 3), 16),
+    g: parseInt(hex.slice(3, 5), 16),
+    b: parseInt(hex.slice(5, 7), 16),
+  });
+
+  const lolLight = parseRgb(BUILTIN_GAMES.lol.theme.light.canvas);
+  const dlLight = parseRgb(BUILTIN_GAMES.deadlock.theme.light.canvas);
+
+  // LoL light canvas must be cool blue-dominant (B > R) and bright
+  assert.ok(lolLight.b > lolLight.r + 15, 'LoL light mode canvas should clearly lean cool Runeterra blue');
+  assert.ok(lolLight.b > 220, 'LoL light mode canvas should remain light and readable');
+
+  // Deadlock light canvas must be warm amber-brown (R > B) and bright
+  assert.ok(dlLight.r > dlLight.b + 20, 'Deadlock light mode canvas should clearly lean warm amber-brown');
+  assert.ok(dlLight.r > 220, 'Deadlock light mode canvas should remain light and readable');
+
+  // Accessible accent contrast holds on both light game canvases
+  const lolLightAccent = resolveAccessibleThemeColors(
+    BUILTIN_GAMES.lol.theme.accent,
+    false,
+    BUILTIN_GAMES.lol.theme.light.canvas
+  );
+  const dlLightAccent = resolveAccessibleThemeColors(
+    BUILTIN_GAMES.deadlock.theme.accent,
+    false,
+    BUILTIN_GAMES.deadlock.theme.light.canvas
+  );
+  assert.ok(computeContrastRatio(lolLightAccent.accent, BUILTIN_GAMES.lol.theme.light.canvas) >= 4.0);
+  assert.ok(computeContrastRatio(dlLightAccent.accent, BUILTIN_GAMES.deadlock.theme.light.canvas) >= 4.0);
+});
+
+

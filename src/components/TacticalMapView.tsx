@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
-  Clock,
   Crosshair,
   Eraser,
   Grid3X3,
@@ -11,16 +12,12 @@ import {
   Layers,
   Loader2,
   MousePointer2,
-  Pause,
   PenTool,
-  Play,
   Plus,
-  RotateCcw,
   Search,
   Shield,
   Sparkles,
   Swords,
-  Timer,
   Trash2,
   Type,
   Undo2,
@@ -30,9 +27,10 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  computeSquareStageSize,
   computeTrueMapRadiusPct,
-  formatDuration,
   getAbilityShapeMeta,
+  paginateItems,
   resolveOfficialAbilityShape,
   type AbilityShape,
 } from '../lib/analytics';
@@ -59,12 +57,8 @@ interface TacticalMapViewProps {
 }
 
 type DrawTool = 'select' | 'pan' | 'pen' | 'arrow' | 'text' | 'eraser';
-type RightHudTab = 'abilities' | 'timers' | null;
 
-interface TimerState {
-  remaining: number;
-  running: boolean;
-}
+const ROSTER_PAGE_SIZE = 24;
 
 interface DrawStroke {
   id: string;
@@ -320,12 +314,10 @@ export function TacticalMapView({
   ddragonVersion,
 }: TacticalMapViewProps) {
   const { t } = useI18n();
-  const { tacticalMap } = game;
 
   // --- Unified Canvas Tool & Layer State ---
   const [tool, setTool] = useState<DrawTool>('select');
   const [inkColor, setInkColor] = useState<string>(INK_COLORS[0].hex);
-  const [rangeScale, setRangeScale] = useState<1 | 1.5>(1);
   const [showStructures, setShowStructures] = useState(true);
   const [showCamps, setShowCamps] = useState(true);
   const [showGrid, setShowGrid] = useState(false);
@@ -333,8 +325,8 @@ export function TacticalMapView({
 
   // --- Floating Game HUD Drawer Toggles ---
   const [rosterOpen, setRosterOpen] = useState(false);
-  const [rightHud, setRightHud] = useState<RightHudTab>(() =>
-    typeof window !== 'undefined' && window.innerWidth >= 1024 ? 'abilities' : null
+  const [abilitiesOpen, setAbilitiesOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.innerWidth >= 1024
   );
 
   // --- Hover Tooltips (projected directly over hovered coordinate) ---
@@ -351,7 +343,7 @@ export function TacticalMapView({
   const [pendingTextPos, setPendingTextPos] = useState<{ x: number; y: number } | null>(null);
   const [pendingTextValue, setPendingTextValue] = useState('');
 
-  // --- Placed Units & Ability Inspector ---
+  // --- Placed Units & Full-Roster Picker (Search + Scroll + Pagination) ---
   const [tokens, setTokens] = useState<PlacedHeroToken[]>(() =>
     buildStarterTokens(game.id, allHeroes)
   );
@@ -363,6 +355,8 @@ export function TacticalMapView({
   >(null);
   const [spawnTeam, setSpawnTeam] = useState<'ally' | 'enemy'>('enemy');
   const [heroSearch, setHeroSearch] = useState('');
+  const [rosterPage, setRosterPage] = useState(1);
+  const [showAllRoster, setShowAllRoster] = useState(false);
   const [heroDetailCache, setHeroDetailCache] = useState<Record<string, LiveHeroDetail>>({});
   const [loadingHeroKey, setLoadingHeroKey] = useState<string | null>(null);
   const [expandedAbilities, setExpandedAbilities] = useState<Record<string, boolean>>({});
@@ -378,17 +372,29 @@ export function TacticalMapView({
     startPanY: number;
   } | null>(null);
 
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const [stageSize, setStageSize] = useState<number>(640);
   const initializedForGameRef = useRef<string>('');
 
-  // --- Objective Timers ---
-  const [timers, setTimers] = useState<Record<string, TimerState>>(() => {
-    const initial: Record<string, TimerState> = {};
-    for (const p of tacticalMap.timerPresets) {
-      initial[p.id] = { remaining: p.durationSeconds, running: false };
-    }
-    return initial;
-  });
+  // Keep the tactical stage strictly 1:1 square inside the available viewport
+  // so placed tokens & ability ranges stay 100% locked to SVG coordinates whenever drawers open/close.
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const measure = () => {
+      const style = window.getComputedStyle(vp);
+      const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+      const availW = Math.max(0, vp.clientWidth - padX);
+      const availH = Math.max(0, vp.clientHeight - padY);
+      setStageSize(computeSquareStageSize(availW, availH, 240));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(vp);
+    return () => ro.disconnect();
+  }, [rosterOpen, abilitiesOpen]);
 
   // Compute current SVG viewBox
   const vb = useMemo(() => computeViewBox(zoom, pan), [zoom, pan]);
@@ -430,11 +436,6 @@ export function TacticalMapView({
 
   // Reset board cleanly when switching games
   useEffect(() => {
-    const resetTimers: Record<string, TimerState> = {};
-    for (const p of tacticalMap.timerPresets) {
-      resetTimers[p.id] = { remaining: p.durationSeconds, running: false };
-    }
-    setTimers(resetTimers);
     setDeadlockLayer('surface');
     setStrokes([]);
     setArrows([]);
@@ -442,11 +443,17 @@ export function TacticalMapView({
     setUndoStack([]);
     setPendingTextPos(null);
     setHeroSearch('');
+    setRosterPage(1);
     setHoveredStructure(null);
     setHoveredCamp(null);
     setZoom(1);
     setPan({ x: 0, y: 0 });
-  }, [game.id, tacticalMap.timerPresets]);
+  }, [game.id]);
+
+  // Reset to page 1 whenever search query changes
+  useEffect(() => {
+    setRosterPage(1);
+  }, [heroSearch]);
 
   const selectedToken = useMemo(
     () => tokens.find((tk) => tk.instanceId === selectedTokenId) ?? null,
@@ -486,28 +493,6 @@ export function TacticalMapView({
     const cacheKey = `${game.id}:${selectedToken.heroKey.toLowerCase()}`;
     return heroDetailCache[cacheKey] ?? null;
   }, [game.id, selectedToken, heroDetailCache]);
-
-  // 1-second tick for running objective timers
-  useEffect(() => {
-    const anyRunning = Object.values(timers).some((st) => st.running);
-    if (!anyRunning) return;
-    const id = window.setInterval(() => {
-      setTimers((prev) => {
-        const next: Record<string, TimerState> = {};
-        for (const [k, st] of Object.entries(prev)) {
-          if (!st.running) {
-            next[k] = st;
-          } else if (st.remaining <= 1) {
-            next[k] = { remaining: 0, running: false };
-          } else {
-            next[k] = { remaining: st.remaining - 1, running: true };
-          }
-        }
-        return next;
-      });
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [timers]);
 
   // Non-passive mouse-wheel zoom locked to the SVG stage (never scrolls page)
   useEffect(() => {
@@ -648,7 +633,7 @@ export function TacticalMapView({
     };
     setTokens((prev) => [...prev, created]);
     setSelectedTokenId(created.instanceId);
-    setRightHud('abilities');
+    setAbilitiesOpen(true);
     setTool('select');
   };
 
@@ -860,19 +845,36 @@ export function TacticalMapView({
     setPendingTextValue('');
   };
 
+  // Full roster sorted alphabetically — never artificially capped so ALL characters of ANY game appear
+  const sortedFullRoster = useMemo(() => {
+    const source = allHeroes.length > 0 ? allHeroes : game.tierList;
+    return [...source].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+  }, [allHeroes, game.tierList]);
+
   const filteredRoster = useMemo(() => {
     const q = heroSearch.trim().toLowerCase();
-    if (!q) return allHeroes.slice(0, 60);
-    return allHeroes
-      .filter(
-        (h) => h.name.toLowerCase().includes(q) || h.role.toLowerCase().includes(q)
-      )
-      .slice(0, 60);
-  }, [allHeroes, heroSearch]);
+    if (!q) return sortedFullRoster;
+    return sortedFullRoster.filter(
+      (h) =>
+        h.name.toLowerCase().includes(q) ||
+        h.role.toLowerCase().includes(q) ||
+        (h.functions ?? []).some((fn) => fn.toLowerCase().includes(q)) ||
+        (h.lanes ?? []).some((ln) => ln.toLowerCase().includes(q))
+    );
+  }, [sortedFullRoster, heroSearch]);
+
+  const paginatedRoster = useMemo(
+    () =>
+      showAllRoster
+        ? paginateItems(filteredRoster, 1, Math.max(1, filteredRoster.length))
+        : paginateItems(filteredRoster, rosterPage, ROSTER_PAGE_SIZE),
+    [filteredRoster, rosterPage, showAllRoster]
+  );
 
   const objectives = liveMapData?.objectives ?? [];
   const neutralCamps = liveMapData?.neutralCamps ?? [];
   const iconScale = 1 / Math.sqrt(zoom);
+  const tokenScale = clamp(stageSize / 720, 0.72, 1);
 
   // Tooltip screen projection
   const hoveredTooltip = useMemo(() => {
@@ -941,16 +943,14 @@ export function TacticalMapView({
             ? 'cursor-not-allowed'
             : 'cursor-default';
 
-  const activeTimersCount = Object.values(timers).filter((st) => st.running).length;
-
   return (
     <section
-      className="relative w-full rounded-2xl border border-slate-800/90 bg-[#090D14] shadow-2xl overflow-hidden flex flex-col"
+      className="relative w-full rounded-2xl border border-[var(--theme-border)] bg-[var(--theme-surface-alt)] shadow-2xl overflow-hidden flex flex-col"
       style={{ height: 'min(92vh, 940px)', minHeight: '760px' }}
       aria-label={t('map.title')}
     >
       {/* TOP INTEGRATED GAME HUD BAR */}
-      <header className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-950/92 backdrop-blur-md border-b border-slate-800/80">
+      <header className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[var(--theme-surface)]/95 backdrop-blur-md border-b border-[var(--theme-border)]">
         {/* Left: Board Title + SVG Badge + Deadlock Layer Selector */}
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <div className="flex items-center gap-2">
@@ -958,17 +958,17 @@ export function TacticalMapView({
               className="h-2.5 w-2.5 rounded-xs shrink-0"
               style={{ backgroundColor: 'var(--game-accent)' }}
             />
-            <h2 className="font-display text-sm font-bold text-white tracking-tight truncate">
-              {t('map.title')} · {game.id === 'lol' ? "Summoner's Rift" : 'Midtown'}
+            <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white tracking-tight truncate">
+              {t('map.title')} · {game.tacticalMap.mapName}
             </h2>
-            <span className="hidden sm:inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+            <span className="hidden sm:inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
               <Sparkles className="h-2.5 w-2.5" />
               {t('map.vectorBadge')}
             </span>
           </div>
 
           {game.id === 'deadlock' && (
-            <div className="flex items-center gap-1 rounded-lg bg-slate-900/90 border border-slate-800 p-0.5">
+            <div className="flex items-center gap-1 rounded-lg bg-[var(--theme-surface-alt)] border border-[var(--theme-border)] p-0.5">
               {(
                 [
                   { id: 'surface', label: t('map.layer.surface') },
@@ -983,9 +983,9 @@ export function TacticalMapView({
                   className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors ${
                     deadlockLayer === layer.id
                       ? layer.id === 'surface'
-                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                        : 'bg-sky-500/25 text-sky-200 border border-sky-400/50'
-                      : 'text-slate-400 hover:text-white'
+                        ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/40'
+                        : 'bg-sky-500/20 text-sky-800 dark:text-sky-200 border border-sky-500/40'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {layer.label}
@@ -995,7 +995,7 @@ export function TacticalMapView({
           )}
         </div>
 
-        {/* Right: Quick Layer Toggles + Scale + Floating HUD Drawer Triggers */}
+        {/* Right: Quick Layer Toggles + Floating HUD Drawer Triggers */}
         <div className="flex flex-wrap items-center gap-1.5">
           {/* Layer toggles */}
           <button
@@ -1003,8 +1003,8 @@ export function TacticalMapView({
             onClick={() => setShowStructures((v) => !v)}
             className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
               showStructures
-                ? 'bg-slate-800/90 border-slate-600 text-white'
-                : 'bg-slate-900/50 border-slate-800 text-slate-400 hover:text-slate-200'
+                ? 'bg-[var(--game-accent)]/15 border-[var(--game-accent)]/50 text-slate-900 dark:text-white font-semibold'
+                : 'bg-[var(--theme-surface-alt)] border-[var(--theme-border)] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
             <Shield className="h-3 w-3" />
@@ -1016,8 +1016,8 @@ export function TacticalMapView({
             onClick={() => setShowCamps((v) => !v)}
             className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
               showCamps
-                ? 'bg-slate-800/90 border-slate-600 text-white'
-                : 'bg-slate-900/50 border-slate-800 text-slate-400 hover:text-slate-200'
+                ? 'bg-[var(--game-accent)]/15 border-[var(--game-accent)]/50 text-slate-900 dark:text-white font-semibold'
+                : 'bg-[var(--theme-surface-alt)] border-[var(--theme-border)] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
             <Layers className="h-3 w-3" />
@@ -1029,26 +1029,15 @@ export function TacticalMapView({
             onClick={() => setShowGrid((v) => !v)}
             className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
               showGrid
-                ? 'bg-slate-800/90 border-slate-600 text-white'
-                : 'bg-slate-900/50 border-slate-800 text-slate-400 hover:text-slate-200'
+                ? 'bg-[var(--game-accent)]/15 border-[var(--game-accent)]/50 text-slate-900 dark:text-white font-semibold'
+                : 'bg-[var(--theme-surface-alt)] border-[var(--theme-border)] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
             <Grid3X3 className="h-3 w-3" />
             <span className="hidden xl:inline">{t('map.layer.grid')}</span>
           </button>
 
-          {/* True Scale vs Visual 1.5x */}
-          <button
-            type="button"
-            onClick={() => setRangeScale((s) => (s === 1 ? 1.5 : 1))}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono-tabular font-semibold bg-slate-900 border border-slate-700/80 text-slate-200 hover:border-slate-500"
-            title="Toggle range scale (1:1 true scale vs 1.5x visual)"
-          >
-            <Crosshair className="h-3 w-3 text-amber-400" />
-            <span>{rangeScale === 1 ? t('map.scale.real') : t('map.scale.expanded')}</span>
-          </button>
-
-          <span className="h-4 w-px bg-slate-800 mx-0.5 hidden sm:block" />
+          <span className="h-4 w-px bg-[var(--theme-border)] mx-0.5 hidden sm:block" />
 
           {/* Floating HUD Drawer Toggles */}
           <button
@@ -1056,60 +1045,47 @@ export function TacticalMapView({
             onClick={() => setRosterOpen((v) => !v)}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors ${
               rosterOpen
-                ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
-                : 'border-slate-700/80 bg-slate-900 text-slate-200 hover:border-slate-500'
+                ? 'border-[var(--game-accent)] bg-[var(--game-accent)] text-[var(--game-accent-fg)]'
+                : 'border-[var(--theme-border)] bg-[var(--theme-surface-alt)] text-slate-800 dark:text-slate-200 hover:border-[var(--game-accent)]/60'
             }`}
           >
             <Users className="h-3.5 w-3.5" />
             <span>{t('map.hud.roster')}</span>
-            <span className="font-mono-tabular text-[10px] opacity-80">({tokens.length})</span>
+            <span className="font-mono-tabular text-[10px] opacity-80">({sortedFullRoster.length})</span>
           </button>
 
           <button
             type="button"
-            onClick={() => setRightHud((cur) => (cur === 'abilities' ? null : 'abilities'))}
+            onClick={() => setAbilitiesOpen((v) => !v)}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors ${
-              rightHud === 'abilities'
-                ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
-                : 'border-slate-700/80 bg-slate-900 text-slate-200 hover:border-slate-500'
+              abilitiesOpen
+                ? 'border-sky-500/60 bg-sky-500/20 text-sky-900 dark:text-sky-200'
+                : 'border-[var(--theme-border)] bg-[var(--theme-surface-alt)] text-slate-800 dark:text-slate-200 hover:border-sky-500/50'
             }`}
           >
             <Swords className="h-3.5 w-3.5" />
             <span>{t('map.hud.abilities')}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setRightHud((cur) => (cur === 'timers' ? null : 'timers'))}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors ${
-              rightHud === 'timers'
-                ? 'border-purple-400/60 bg-purple-500/20 text-purple-200'
-                : 'border-slate-700/80 bg-slate-900 text-slate-200 hover:border-slate-500'
-            }`}
-          >
-            <Timer className="h-3.5 w-3.5" />
-            <span>{t('map.hud.timers')}</span>
-            {activeTimersCount > 0 && (
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            )}
           </button>
         </div>
       </header>
 
       {/* MAIN FULL-BLEED INTERACTIVE MAP VIEWPORT */}
       <div
-        className={`relative flex-1 min-h-0 flex items-center justify-center bg-[#090D14] overflow-hidden select-none pt-2 pb-16 px-2 transition-[padding] duration-200 ${
-          rosterOpen ? 'lg:pl-[300px]' : ''
-        } ${rightHud ? 'lg:pr-[336px]' : ''}`}
+        ref={viewportRef}
+        className={`relative flex-1 min-h-0 flex items-center justify-center bg-[var(--theme-canvas)] overflow-hidden select-none pt-3 pb-16 px-3 ${
+          rosterOpen ? 'lg:pl-[312px]' : ''
+        } ${abilitiesOpen ? 'lg:pr-[336px]' : ''}`}
       >
-        {/* Square 1:1 Pure Vector SVG Tactical Stage */}
+        {/* Strictly 1:1 Square Pure Vector SVG Tactical Stage (measured via ResizeObserver) */}
         <div
           ref={stageRef}
+          data-testid="tactical-map-stage"
           onPointerDown={handleStagePointerDown}
           onPointerMove={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
           onPointerCancel={handleStagePointerUp}
-          className={`relative h-full aspect-square max-w-full max-h-full overflow-hidden rounded-xl border border-slate-800/80 shadow-xl touch-none ${stageCursor}`}
+          style={{ width: `${stageSize}px`, height: `${stageSize}px` }}
+          className={`relative shrink-0 overflow-hidden rounded-xl border border-[var(--theme-border)] bg-[#090D14] shadow-xl touch-none ${stageCursor}`}
         >
           {/* MASTER PURE VECTOR SVG (Map + Structures + Camps + Ability Ranges + Drawings) */}
           <svg
@@ -1144,7 +1120,7 @@ export function TacticalMapView({
               />
             )}
 
-            {/* 2. Hovered Structure True-Scale Attack Range Ring */}
+            {/* 2. Hovered Structure True-Scale Attack Range Ring (Always 1:1 Real Scale) */}
             {showStructures && hoveredStructure && hoveredStructure.attackRange && (
               <circle
                 cx={hoveredStructure.x}
@@ -1152,7 +1128,7 @@ export function TacticalMapView({
                 r={computeTrueMapRadiusPct(
                   hoveredStructure.attackRange,
                   hoveredStructure.attackRangeUnit ?? (game.id === 'lol' ? 'units' : 'meters'),
-                  rangeScale
+                  1
                 )}
                 fill={hoveredStructure.team === 'team0' ? '#38BDF8' : '#F43F5E'}
                 fillOpacity="0.14"
@@ -1292,7 +1268,7 @@ export function TacticalMapView({
                   const baseRadius = computeTrueMapRadiusPct(
                     ring.value,
                     ring.unit,
-                    rangeScale
+                    1
                   );
                   const radius = Math.max(1.8, baseRadius);
                   const strokeColor = ring.color || (tk.team === 'ally' ? '#38BDF8' : '#FB7185');
@@ -1489,7 +1465,11 @@ export function TacticalMapView({
               return (
                 <div
                   key={tk.instanceId}
-                  style={{ left: `${sx}%`, top: `${sy}%` }}
+                  style={{
+                    left: `${sx}%`,
+                    top: `${sy}%`,
+                    transform: `translate(-50%, -50%) scale(${tokenScale})`,
+                  }}
                   onPointerDown={(ev) => {
                     if (tool !== 'select' && tool !== 'eraser') return;
                     ev.stopPropagation();
@@ -1498,10 +1478,10 @@ export function TacticalMapView({
                       return;
                     }
                     setSelectedTokenId(tk.instanceId);
-                    setRightHud('abilities');
+                    setAbilitiesOpen(true);
                     setDraggingId({ kind: 'token', id: tk.instanceId });
                   }}
-                  className={`pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 group ${
+                  className={`pointer-events-auto absolute group ${
                     tool === 'select'
                       ? 'cursor-grab active:cursor-grabbing'
                       : tool === 'eraser'
@@ -1646,33 +1626,39 @@ export function TacticalMapView({
           </div>
         </div>
 
-        {/* FLOATING LEFT HUD DRAWER: UNITS / ROSTER SPAWNER */}
+        {/* FLOATING LEFT HUD DRAWER: FULL-GAME CHARACTER ROSTER (SEARCH + SCROLL + PAGINATION) */}
         {rosterOpen && (
-          <aside className="absolute top-3 left-3 bottom-20 z-30 w-64 sm:w-72 rounded-xl border border-slate-700/90 bg-slate-950/94 backdrop-blur-md shadow-2xl flex flex-col overflow-hidden">
-            <div className="px-3 py-2.5 border-b border-slate-800 flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
-                <Users className="h-3.5 w-3.5 text-amber-400" />
-                <span className="text-xs font-bold text-white">{t('map.hud.roster')}</span>
+          <aside className="absolute top-3 left-3 bottom-20 z-30 w-68 sm:w-72 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface)]/95 backdrop-blur-md shadow-2xl flex flex-col overflow-hidden">
+            <div className="px-3 py-2.5 border-b border-[var(--theme-border)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Users className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--game-accent)' }} />
+                <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                  {t('map.hud.roster')}
+                </span>
+                <span className="font-mono-tabular text-[10px] px-1.5 py-0.5 rounded bg-[var(--theme-surface-alt)] border border-[var(--theme-border)] text-slate-600 dark:text-slate-300">
+                  {filteredRoster.length}/{sortedFullRoster.length}
+                </span>
               </div>
               <button
                 type="button"
                 onClick={() => setRosterOpen(false)}
-                className="p-1 rounded text-slate-400 hover:text-white"
+                aria-label="Fechar personagens"
+                className="p-1 rounded text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
 
-            <div className="p-2.5 space-y-2 border-b border-slate-800">
+            <div className="p-2.5 space-y-2 border-b border-[var(--theme-border)]">
               {/* Ally / Enemy Team Switcher */}
-              <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-900 p-0.5 border border-slate-800">
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-[var(--theme-surface-alt)] p-0.5 border border-[var(--theme-border)]">
                 <button
                   type="button"
                   onClick={() => setSpawnTeam('ally')}
                   className={`py-1 rounded-md text-[11px] font-semibold transition-colors ${
                     spawnTeam === 'ally'
-                      ? 'bg-sky-500/25 text-sky-200 border border-sky-400/50'
-                      : 'text-slate-400 hover:text-white'
+                      ? 'bg-sky-500/20 text-sky-800 dark:text-sky-200 border border-sky-500/40'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {t('map.team.ally')}
@@ -1682,8 +1668,8 @@ export function TacticalMapView({
                   onClick={() => setSpawnTeam('enemy')}
                   className={`py-1 rounded-md text-[11px] font-semibold transition-colors ${
                     spawnTeam === 'enemy'
-                      ? 'bg-rose-500/25 text-rose-200 border border-rose-400/50'
-                      : 'text-slate-400 hover:text-white'
+                      ? 'bg-rose-500/20 text-rose-800 dark:text-rose-200 border border-rose-500/40'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {t('map.team.enemy')}
@@ -1697,154 +1683,196 @@ export function TacticalMapView({
                   value={heroSearch}
                   onChange={(e) => setHeroSearch(e.target.value)}
                   placeholder={t('map.spawn.placeholder')}
-                  className="w-full rounded-lg bg-slate-900 border border-slate-700/80 pl-8 pr-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                  aria-label={t('map.spawn.placeholder')}
+                  className="w-full rounded-lg bg-[var(--theme-surface-alt)] border border-[var(--theme-border)] pl-8 pr-7 py-1.5 text-xs text-slate-900 dark:text-white placeholder:text-slate-500 focus:outline-none focus:border-[var(--game-accent)]"
                 />
+                {heroSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setHeroSearch('')}
+                    aria-label="Limpar busca"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
               </div>
-              <p className="text-[10px] text-slate-400">{t('map.spawn.hint')}</p>
+              <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 dark:text-slate-400">
+                <span className="truncate">{t('map.spawn.hint')}</span>
+                <button
+                  type="button"
+                  onClick={() => setShowAllRoster((v) => !v)}
+                  className="shrink-0 font-semibold hover:underline"
+                  style={{ color: 'var(--game-accent)' }}
+                >
+                  {showAllRoster ? 'Paginar' : 'Ver todos'}
+                </button>
+              </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-2 grid grid-cols-3 gap-1.5 content-start">
-              {filteredRoster.map((hero) => (
-                <button
-                  key={hero.id}
-                  type="button"
-                  onClick={() => handleSpawnHero(hero)}
-                  className="group flex flex-col items-center gap-1 p-1.5 rounded-lg bg-slate-900/70 border border-slate-800 hover:border-amber-400/60 transition-colors"
-                >
-                  <div className="relative">
-                    <HeroPortrait
-                      gameId={game.id}
-                      assetKey={hero.assetKey}
-                      name={hero.name}
-                      portraitUrl={hero.portraitUrl}
-                      ddragonVersion={ddragonVersion}
-                      hue={hero.avatarHue}
-                      size="sm"
-                    />
-                    <span className="absolute -bottom-1 -right-1 h-4 w-4 rounded-full bg-slate-950 border border-slate-700 flex items-center justify-center text-amber-300 opacity-0 group-hover:opacity-100 transition-opacity">
-                      <Plus className="h-2.5 w-2.5" />
+            <div className="flex-1 overflow-y-scroll p-2 grid grid-cols-3 gap-1.5 content-start tactical-scrollbar">
+              {paginatedRoster.items.length === 0 ? (
+                <div className="col-span-3 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Nenhum personagem encontrado para "{heroSearch}".
+                </div>
+              ) : (
+                paginatedRoster.items.map((hero) => (
+                  <button
+                    key={hero.id}
+                    type="button"
+                    onClick={() => handleSpawnHero(hero)}
+                    className="group flex flex-col items-center gap-1 p-1.5 rounded-lg bg-[var(--theme-surface-alt)] border border-[var(--theme-border)] hover:border-[var(--game-accent)] transition-colors"
+                  >
+                    <div className="relative">
+                      <HeroPortrait
+                        gameId={game.id}
+                        assetKey={hero.assetKey}
+                        name={hero.name}
+                        portraitUrl={hero.portraitUrl}
+                        ddragonVersion={ddragonVersion}
+                        hue={hero.avatarHue}
+                        size="sm"
+                      />
+                      <span className="absolute -bottom-1 -right-1 h-4 w-4 rounded-full bg-slate-950 border border-slate-700 flex items-center justify-center text-amber-300 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <Plus className="h-2.5 w-2.5" />
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-medium text-slate-800 dark:text-slate-200 truncate w-full text-center">
+                      {hero.name}
                     </span>
-                  </div>
-                  <span className="text-[10px] font-medium text-slate-200 truncate w-full text-center">
-                    {hero.name}
-                  </span>
-                </button>
-              ))}
+                  </button>
+                ))
+              )}
             </div>
+
+            {/* Pagination Footer */}
+            {!showAllRoster && paginatedRoster.totalPages > 1 && (
+              <div className="px-2.5 py-2 border-t border-[var(--theme-border)] bg-[var(--theme-surface-alt)]/80 flex items-center justify-between gap-1.5">
+                <button
+                  type="button"
+                  disabled={paginatedRoster.page <= 1}
+                  onClick={() => setRosterPage((p) => Math.max(1, p - 1))}
+                  aria-label="Página anterior"
+                  className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface)] text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                </button>
+                <span className="font-mono-tabular text-[11px] text-slate-700 dark:text-slate-300">
+                  Pág. {paginatedRoster.page}/{paginatedRoster.totalPages}{' '}
+                  <span className="text-[10px] opacity-75">
+                    ({paginatedRoster.startIndex + 1}–{paginatedRoster.endIndex})
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  disabled={paginatedRoster.page >= paginatedRoster.totalPages}
+                  onClick={() => setRosterPage((p) => Math.min(paginatedRoster.totalPages, p + 1))}
+                  aria-label="Próxima página"
+                  className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface)] text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] disabled:opacity-40"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
           </aside>
         )}
 
-        {/* FLOATING RIGHT HUD DRAWER: SELECTED UNIT ABILITIES OR OBJECTIVE TIMERS */}
-        {rightHud && (
-          <aside className="absolute top-3 right-3 bottom-20 z-30 w-72 sm:w-80 rounded-xl border border-slate-700/90 bg-slate-950/94 backdrop-blur-md shadow-2xl flex flex-col overflow-hidden">
-            {/* Drawer Header with Mode Switcher */}
-            <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setRightHud('abilities')}
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold ${
-                    rightHud === 'abilities'
-                      ? 'bg-sky-500/20 text-sky-200'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <Swords className="h-3 w-3" />
-                  <span>{t('map.hud.abilities')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRightHud('timers')}
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold ${
-                    rightHud === 'timers'
-                      ? 'bg-purple-500/20 text-purple-200'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <Clock className="h-3 w-3" />
-                  <span>{t('map.hud.timers')}</span>
-                </button>
+        {/* FLOATING RIGHT HUD DRAWER: SELECTED UNIT ABILITIES */}
+        {abilitiesOpen && (
+          <aside className="absolute top-3 right-3 bottom-20 z-30 w-72 sm:w-80 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface)]/95 backdrop-blur-md shadow-2xl flex flex-col overflow-hidden">
+            {/* Drawer Header */}
+            <div className="px-3 py-2 border-b border-[var(--theme-border)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Swords className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400" />
+                <span className="text-xs font-bold text-slate-900 dark:text-white">
+                  {t('map.hud.abilities')}
+                </span>
               </div>
               <button
                 type="button"
-                onClick={() => setRightHud(null)}
-                className="p-1 rounded text-slate-400 hover:text-white"
+                onClick={() => setAbilitiesOpen(false)}
+                aria-label="Fechar habilidades"
+                className="p-1 rounded text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
 
-            {rightHud === 'abilities' ? (
-              <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
-                {!selectedToken ? (
-                  <div className="py-10 text-center space-y-2">
-                    <Crosshair className="h-7 w-7 text-slate-600 mx-auto" />
-                    <p className="text-xs text-slate-400 leading-relaxed">
-                      {t('map.abilities.selectHint')}
-                    </p>
-                  </div>
-                ) : (
-                  <>
-                    {/* Selected Unit Identity Strip */}
-                    <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-800">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <HeroPortrait
-                          gameId={game.id}
-                          assetKey={selectedToken.assetKey}
-                          name={selectedToken.name}
-                          portraitUrl={selectedToken.portraitUrl}
-                          ddragonVersion={ddragonVersion}
-                          hue={selectedToken.avatarHue}
-                          size="sm"
-                        />
-                        <div className="min-w-0">
-                          <p className="text-sm font-bold text-white truncate">
-                            {selectedToken.name}
-                          </p>
-                          <div className="flex items-center gap-1.5 text-[10px]">
-                            <span
-                              className={
-                                selectedToken.team === 'ally'
-                                  ? 'text-sky-400 font-semibold'
-                                  : 'text-rose-400 font-semibold'
-                              }
-                            >
-                              {selectedToken.team === 'ally'
-                                ? t('map.team.ally')
-                                : t('map.team.enemy')}
-                            </span>
-                            {selectedToken.laneLabel && (
-                              <span className="text-slate-400">· {selectedToken.laneLabel}</span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1 shrink-0">
-                        {selectedToken.activeRanges.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => handleClearTokenRanges(selectedToken.instanceId)}
-                            className="px-2 py-1 rounded text-[10px] font-semibold bg-slate-800 text-slate-200 hover:bg-slate-700"
+            <div className="flex-1 overflow-y-scroll tactical-scrollbar p-3 space-y-2.5">
+              {!selectedToken ? (
+                <div className="py-10 text-center space-y-2">
+                  <Crosshair className="h-7 w-7 text-slate-400 dark:text-slate-600 mx-auto" />
+                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                    {t('map.abilities.selectHint')}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* Selected Unit Identity Strip */}
+                  <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[var(--theme-border)]">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <HeroPortrait
+                        gameId={game.id}
+                        assetKey={selectedToken.assetKey}
+                        name={selectedToken.name}
+                        portraitUrl={selectedToken.portraitUrl}
+                        ddragonVersion={ddragonVersion}
+                        hue={selectedToken.avatarHue}
+                        size="sm"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                          {selectedToken.name}
+                        </p>
+                        <div className="flex items-center gap-1.5 text-[10px]">
+                          <span
+                            className={
+                              selectedToken.team === 'ally'
+                                ? 'text-sky-600 dark:text-sky-400 font-semibold'
+                                : 'text-rose-600 dark:text-rose-400 font-semibold'
+                            }
                           >
-                            {t('map.abilities.clearRanges')}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveToken(selectedToken.instanceId)}
-                          className="p-1.5 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-500/10"
-                          title="Remove unit"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                            {selectedToken.team === 'ally'
+                              ? t('map.team.ally')
+                              : t('map.team.enemy')}
+                          </span>
+                          {selectedToken.laneLabel && (
+                            <span className="text-slate-500 dark:text-slate-400">
+                              · {selectedToken.laneLabel}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
-                    <p className="text-[11px] text-slate-400">{t('map.abilities.clickToCast')}</p>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {selectedToken.activeRanges.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleClearTokenRanges(selectedToken.instanceId)}
+                          className="px-2 py-1 rounded text-[10px] font-semibold bg-[var(--theme-surface-alt)] border border-[var(--theme-border)] text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)]"
+                        >
+                          {t('map.abilities.clearRanges')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveToken(selectedToken.instanceId)}
+                        className="p-1.5 rounded text-slate-500 dark:text-slate-400 hover:text-rose-500 dark:hover:text-rose-400 hover:bg-rose-500/10"
+                        title="Remove unit"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
 
-                    {/* Auto Attack Range Card */}
-                    {autoAttackInfo && (() => {
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    {t('map.abilities.clickToCast')}
+                  </p>
+
+                  {/* Auto Attack Range Card */}
+                  {autoAttackInfo &&
+                    (() => {
                       const activeRing = selectedToken.activeRanges.find((r) => r.id === 'aa');
                       return (
                         <button
@@ -1862,290 +1890,238 @@ export function TacticalMapView({
                           }
                           className={`w-full text-left rounded-lg border p-2.5 transition-colors flex items-center justify-between ${
                             activeRing
-                              ? 'border-amber-400/70 bg-amber-500/15'
-                              : 'border-slate-800 bg-slate-900/75 hover:border-slate-600'
+                              ? 'border-amber-500/70 bg-amber-500/15'
+                              : 'border-[var(--theme-border)] bg-[var(--theme-surface-alt)]/75 hover:border-[var(--game-accent)]'
                           }`}
                         >
-                          <span className="text-xs font-bold text-white">
+                          <span className="text-xs font-bold text-slate-900 dark:text-white">
                             {t('map.abilities.autoAttack')}
                           </span>
-                          <span className="font-mono-tabular text-[11px] font-semibold text-amber-300">
+                          <span className="font-mono-tabular text-[11px] font-semibold text-amber-700 dark:text-amber-300">
                             {autoAttackInfo.displayText}
                           </span>
                         </button>
                       );
                     })()}
 
-                    {/* Official Abilities List (Collapsed by default: Icon + Name + Range + Expand Chevron) */}
-                    {loadingHeroKey && !selectedHeroDetail ? (
-                      <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-400">
-                        <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
-                        <span>{t('map.abilities.loading')}</span>
-                      </div>
-                    ) : (
-                      <div className="space-y-1.5">
-                        {(selectedHeroDetail?.abilities ?? []).map((ab, idx) => {
-                          const rangeInfo = getAbilityRangeInfo(game.id, ab);
-                          const officialShape = resolveOfficialAbilityShape(
-                            selectedToken.name,
-                            ab.key,
-                            ab.name,
-                            ab.summary,
-                            false
-                          );
-                          const officialMeta = getAbilityShapeMeta(officialShape);
-                          const ringId = `ab-${ab.key}-${idx}`;
-                          const activeRing = selectedToken.activeRanges.find((r) => r.id === ringId);
-                          const isExpanded = Boolean(expandedAbilities[ringId]);
-                          const hasDetails = Boolean(
-                            ab.summary ||
-                              ab.cooldown ||
-                              (ab.stats && ab.stats.length > 0) ||
-                              (ab.scalingNotes && ab.scalingNotes.length > 0)
-                          );
+                  {/* Official Abilities List (Collapsed by default: Icon + Name + Range + Expand Chevron) */}
+                  {loadingHeroKey && !selectedHeroDetail ? (
+                    <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <Loader2 className="h-4 w-4 animate-spin text-amber-500 dark:text-amber-400" />
+                      <span>{t('map.abilities.loading')}</span>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {(selectedHeroDetail?.abilities ?? []).map((ab, idx) => {
+                        const rangeInfo = getAbilityRangeInfo(game.id, ab);
+                        const officialShape = resolveOfficialAbilityShape(
+                          selectedToken.name,
+                          ab.key,
+                          ab.name,
+                          ab.summary,
+                          false
+                        );
+                        const officialMeta = getAbilityShapeMeta(officialShape);
+                        const ringId = `ab-${ab.key}-${idx}`;
+                        const activeRing = selectedToken.activeRanges.find((r) => r.id === ringId);
+                        const isExpanded = Boolean(expandedAbilities[ringId]);
+                        const hasDetails = Boolean(
+                          ab.summary ||
+                            ab.cooldown ||
+                            (ab.stats && ab.stats.length > 0) ||
+                            (ab.scalingNotes && ab.scalingNotes.length > 0)
+                        );
 
-                          return (
-                            <div
-                              key={ringId}
-                              className={`rounded-lg border transition-colors overflow-hidden ${
-                                activeRing
-                                  ? 'border-sky-400/70 bg-sky-500/12'
-                                  : 'border-slate-800 bg-slate-900/75 hover:border-slate-700'
-                              }`}
-                            >
-                              {/* Compact Single-Line Header: Icon + Name + Range Unit + Expand Arrow */}
-                              <div className="flex items-center gap-1.5 p-2">
-                                <button
-                                  type="button"
-                                  disabled={!rangeInfo}
-                                  onClick={() => {
-                                    if (!rangeInfo) return;
-                                    handleToggleAbilityRange(selectedToken.instanceId, {
-                                      id: ringId,
-                                      label: `${ab.key} ${ab.name}`,
-                                      value: rangeInfo.value,
-                                      unit: rangeInfo.unit,
-                                      displayText: rangeInfo.displayText,
-                                      officialShape,
-                                    });
-                                  }}
-                                  className={`flex-1 min-w-0 flex items-center justify-between gap-2 text-left ${
-                                    rangeInfo ? 'cursor-pointer' : 'cursor-default opacity-80'
-                                  }`}
-                                  title={
-                                    rangeInfo
-                                      ? `${ab.key} ${ab.name} · ${rangeInfo.displayText}`
-                                      : `${ab.key} ${ab.name}`
-                                  }
-                                >
-                                  <div className="flex items-center gap-2 min-w-0">
-                                    {ab.iconUrl ? (
-                                      <img
-                                        src={ab.iconUrl}
-                                        alt={ab.name}
-                                        className="h-7 w-7 rounded border border-slate-700 object-cover shrink-0"
-                                      />
-                                    ) : (
-                                      <span className="h-7 w-7 rounded bg-slate-800 border border-slate-700 text-[11px] font-bold text-amber-300 flex items-center justify-center shrink-0">
-                                        {ab.key}
-                                      </span>
-                                    )}
-                                    <p className="text-xs font-bold text-white truncate">
-                                      <span className="text-amber-300 mr-1">{ab.key}</span>
-                                      {ab.name}
-                                    </p>
-                                  </div>
-
-                                  {rangeInfo && (
-                                    <span className="font-mono-tabular text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 shrink-0">
-                                      {rangeInfo.displayText}
+                        return (
+                          <div
+                            key={ringId}
+                            className={`rounded-lg border transition-colors overflow-hidden ${
+                              activeRing
+                                ? 'border-sky-500/70 bg-sky-500/12'
+                                : 'border-[var(--theme-border)] bg-[var(--theme-surface-alt)]/70 hover:border-[var(--game-accent)]/60'
+                            }`}
+                          >
+                            {/* Compact Single-Line Header: Icon + Name + Range Unit + Expand Arrow */}
+                            <div className="flex items-center gap-1.5 p-2">
+                              <button
+                                type="button"
+                                disabled={!rangeInfo}
+                                onClick={() => {
+                                  if (!rangeInfo) return;
+                                  handleToggleAbilityRange(selectedToken.instanceId, {
+                                    id: ringId,
+                                    label: `${ab.key} ${ab.name}`,
+                                    value: rangeInfo.value,
+                                    unit: rangeInfo.unit,
+                                    displayText: rangeInfo.displayText,
+                                    officialShape,
+                                  });
+                                }}
+                                className={`flex-1 min-w-0 flex items-center justify-between gap-2 text-left ${
+                                  rangeInfo ? 'cursor-pointer' : 'cursor-default opacity-80'
+                                }`}
+                                title={
+                                  rangeInfo
+                                    ? `${ab.key} ${ab.name} · ${rangeInfo.displayText}`
+                                    : `${ab.key} ${ab.name}`
+                                }
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  {ab.iconUrl ? (
+                                    <img
+                                      src={ab.iconUrl}
+                                      alt={ab.name}
+                                      className="h-7 w-7 rounded border border-[var(--theme-border)] bg-slate-900/90 object-cover shrink-0 p-0.5"
+                                    />
+                                  ) : (
+                                    <span className="h-7 w-7 rounded bg-[var(--theme-surface)] border border-[var(--theme-border)] text-[11px] font-bold text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                                      {ab.key}
                                     </span>
                                   )}
-                                </button>
-
-                                {hasDetails && (
-                                  <button
-                                    type="button"
-                                    onClick={(ev) => {
-                                      ev.stopPropagation();
-                                      setExpandedAbilities((prev) => ({
-                                        ...prev,
-                                        [ringId]: !prev[ringId],
-                                      }));
-                                    }}
-                                    aria-expanded={isExpanded}
-                                    aria-label={
-                                      isExpanded
-                                        ? `Recolher descrição de ${ab.name}`
-                                        : `Expandir descrição de ${ab.name}`
-                                    }
-                                    className="p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors shrink-0"
-                                  >
-                                    {isExpanded ? (
-                                      <ChevronUp className="h-3.5 w-3.5" />
-                                    ) : (
-                                      <ChevronDown className="h-3.5 w-3.5" />
-                                    )}
-                                  </button>
-                                )}
-                              </div>
-
-                              {/* Shape Switcher when active on map (Official always highlighted) */}
-                              {activeRing && (
-                                <div className="px-2 pb-2 pt-1 border-t border-slate-800/80 flex items-center gap-1 flex-wrap">
-                                  {ABILITY_SHAPES.map((shape) => {
-                                    const meta = getAbilityShapeMeta(shape);
-                                    const isCurrent = activeRing.shape === shape;
-                                    const isOfficial = activeRing.officialShape === shape;
-                                    return (
-                                      <button
-                                        key={shape}
-                                        type="button"
-                                        onClick={() =>
-                                          handleUpdateRingShape(
-                                            selectedToken.instanceId,
-                                            activeRing.id,
-                                            shape
-                                          )
-                                        }
-                                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors ${
-                                          isCurrent
-                                            ? 'bg-sky-500 text-slate-950'
-                                            : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                                        }`}
-                                      >
-                                        {meta.shortLabel}
-                                        {isOfficial ? ' ★' : ''}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              )}
-
-                              {/* Collapsible Description, Cooldown, Damage & Scaling */}
-                              {isExpanded && hasDetails && (
-                                <div className="px-2.5 pb-2.5 pt-2 border-t border-slate-800/80 bg-slate-950/50 space-y-1.5">
-                                  <p className="text-[10px] font-medium text-slate-400">
-                                    {officialMeta.label} ({t('map.abilities.official')})
+                                  <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                    <span className="text-amber-700 dark:text-amber-300 mr-1">
+                                      {ab.key}
+                                    </span>
+                                    {ab.name}
                                   </p>
-
-                                  {ab.summary && (
-                                    <p className="text-[11px] leading-relaxed text-slate-300">
-                                      {ab.summary}
-                                    </p>
-                                  )}
-
-                                  {((ab.stats && ab.stats.length > 0) ||
-                                    (ab.scalingNotes && ab.scalingNotes.length > 0) ||
-                                    ab.cooldown) && (
-                                    <div className="flex flex-wrap gap-x-2.5 gap-y-1 pt-1.5 border-t border-slate-800/70 text-[10px] font-mono-tabular">
-                                      {ab.cooldown && (
-                                        <span className="text-sky-300">
-                                          <strong className="font-sans text-slate-400">
-                                            {t('map.abilities.cooldown')}:{' '}
-                                          </strong>
-                                          {ab.cooldown}
-                                        </span>
-                                      )}
-                                      {(ab.stats ?? []).slice(0, 4).map((st, sIdx) => (
-                                        <span key={`${st.label}-${sIdx}`} className="text-rose-300">
-                                          <strong className="font-sans text-slate-400">
-                                            {st.label}:{' '}
-                                          </strong>
-                                          {st.value}
-                                          {st.scaling ? (
-                                            <span className="text-emerald-300 ml-1">
-                                              ({st.scaling})
-                                            </span>
-                                          ) : null}
-                                        </span>
-                                      ))}
-                                      {(ab.scalingNotes ?? []).slice(0, 2).map((note, nIdx) => (
-                                        <span key={`sc-${nIdx}`} className="text-emerald-300">
-                                          <strong className="font-sans text-slate-400">
-                                            {t('map.abilities.scaling')}:{' '}
-                                          </strong>
-                                          {note}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  )}
                                 </div>
+
+                                {rangeInfo && (
+                                  <span className="font-mono-tabular text-[10px] font-bold px-1.5 py-0.5 rounded bg-[var(--theme-surface)] border border-[var(--theme-border)] text-sky-700 dark:text-sky-300 shrink-0">
+                                    {rangeInfo.displayText}
+                                  </span>
+                                )}
+                              </button>
+
+                              {hasDetails && (
+                                <button
+                                  type="button"
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    setExpandedAbilities((prev) => ({
+                                      ...prev,
+                                      [ringId]: !prev[ringId],
+                                    }));
+                                  }}
+                                  aria-expanded={isExpanded}
+                                  aria-label={
+                                    isExpanded
+                                      ? `Recolher descrição de ${ab.name}`
+                                      : `Expandir descrição de ${ab.name}`
+                                  }
+                                  className="p-1 rounded-md text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-500/10 transition-colors shrink-0"
+                                >
+                                  {isExpanded ? (
+                                    <ChevronUp className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
                               )}
                             </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            ) : (
-              /* TIMERS HUD TAB */
-              <div className="flex-1 overflow-y-auto p-3 space-y-2">
-                {tacticalMap.timerPresets.map((preset) => {
-                  const st = timers[preset.id] ?? {
-                    remaining: preset.durationSeconds,
-                    running: false,
-                  };
-                  return (
-                    <div
-                      key={preset.id}
-                      className="rounded-lg border border-slate-800 bg-slate-900/75 p-2.5 flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-white truncate">{preset.label}</p>
-                        <p className="text-[11px] font-mono-tabular text-amber-300 mt-0.5">
-                          {formatDuration(st.remaining)}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setTimers((prev) => ({
-                              ...prev,
-                              [preset.id]: {
-                                remaining:
-                                  st.remaining === 0 ? preset.durationSeconds : st.remaining,
-                                running: !st.running,
-                              },
-                            }))
-                          }
-                          className={`p-1.5 rounded-md border ${
-                            st.running
-                              ? 'border-amber-400/60 bg-amber-500/20 text-amber-300'
-                              : 'border-slate-700 bg-slate-800 text-slate-200 hover:text-white'
-                          }`}
-                          aria-label={st.running ? 'Pause timer' : 'Start timer'}
-                        >
-                          {st.running ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setTimers((prev) => ({
-                              ...prev,
-                              [preset.id]: { remaining: preset.durationSeconds, running: false },
-                            }))
-                          }
-                          className="p-1.5 rounded-md border border-slate-700 bg-slate-800 text-slate-300 hover:text-white"
-                          aria-label="Reset timer"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
+
+                            {/* Shape Switcher when active on map (Official always highlighted) */}
+                            {activeRing && (
+                              <div className="px-2 pb-2 pt-1 border-t border-[var(--theme-border)] flex items-center gap-1 flex-wrap">
+                                {ABILITY_SHAPES.map((shape) => {
+                                  const meta = getAbilityShapeMeta(shape);
+                                  const isCurrent = activeRing.shape === shape;
+                                  const isOfficial = activeRing.officialShape === shape;
+                                  return (
+                                    <button
+                                      key={shape}
+                                      type="button"
+                                      onClick={() =>
+                                        handleUpdateRingShape(
+                                          selectedToken.instanceId,
+                                          activeRing.id,
+                                          shape
+                                        )
+                                      }
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors ${
+                                        isCurrent
+                                          ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)]'
+                                          : 'bg-[var(--theme-surface)] border border-[var(--theme-border)] text-slate-700 dark:text-slate-300 hover:border-[var(--game-accent)]'
+                                      }`}
+                                    >
+                                      {meta.shortLabel}
+                                      {isOfficial ? ' ★' : ''}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {/* Collapsible Description, Cooldown, Damage & Scaling */}
+                            {isExpanded && hasDetails && (
+                              <div className="px-2.5 pb-2.5 pt-2 border-t border-[var(--theme-border)] bg-[var(--theme-surface)]/80 space-y-1.5">
+                                <p className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                  {officialMeta.label} ({t('map.abilities.official')})
+                                </p>
+
+                                {ab.summary && (
+                                  <p className="text-[11px] leading-relaxed text-slate-700 dark:text-slate-300">
+                                    {ab.summary}
+                                  </p>
+                                )}
+
+                                {((ab.stats && ab.stats.length > 0) ||
+                                  (ab.scalingNotes && ab.scalingNotes.length > 0) ||
+                                  ab.cooldown) && (
+                                  <div className="flex flex-wrap gap-x-2.5 gap-y-1 pt-1.5 border-t border-[var(--theme-border)] text-[10px] font-mono-tabular">
+                                    {ab.cooldown && (
+                                      <span className="text-sky-700 dark:text-sky-300">
+                                        <strong className="font-sans text-slate-600 dark:text-slate-400">
+                                          {t('map.abilities.cooldown')}:{' '}
+                                        </strong>
+                                        {ab.cooldown}
+                                      </span>
+                                    )}
+                                    {(ab.stats ?? []).slice(0, 4).map((st, sIdx) => (
+                                      <span
+                                        key={`${st.label}-${sIdx}`}
+                                        className="text-rose-700 dark:text-rose-300"
+                                      >
+                                        <strong className="font-sans text-slate-600 dark:text-slate-400">
+                                          {st.label}:{' '}
+                                        </strong>
+                                        {st.value}
+                                        {st.scaling ? (
+                                          <span className="text-emerald-700 dark:text-emerald-300 ml-1">
+                                            ({st.scaling})
+                                          </span>
+                                        ) : null}
+                                      </span>
+                                    ))}
+                                    {(ab.scalingNotes ?? []).slice(0, 2).map((note, nIdx) => (
+                                      <span
+                                        key={`sc-${nIdx}`}
+                                        className="text-emerald-700 dark:text-emerald-300"
+                                      >
+                                        <strong className="font-sans text-slate-600 dark:text-slate-400">
+                                          {t('map.abilities.scaling')}:{' '}
+                                        </strong>
+                                        {note}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
-              </div>
-            )}
+                  )}
+                </>
+              )}
+            </div>
           </aside>
         )}
 
         {/* FLOATING BOTTOM-CENTER GAME ACTION DOCK */}
         <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[96%] overflow-x-auto">
-          <div className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl bg-slate-950/92 backdrop-blur-md border border-slate-700/90 shadow-2xl">
+          <div className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl bg-[var(--theme-surface)]/95 backdrop-blur-md border border-[var(--theme-border)] shadow-2xl">
             {/* Drawing & Navigation Tools */}
             {(
               [
@@ -2167,20 +2143,20 @@ export function TacticalMapView({
                   title={`${item.label} (${item.key})`}
                   className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     active
-                      ? 'bg-amber-400 text-slate-950 shadow-sm'
-                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                      ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)] shadow-sm'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-500/10 hover:text-slate-950 dark:hover:text-white'
                   }`}
                 >
                   <Icon className="h-3.5 w-3.5 shrink-0" />
                   <span className="hidden xl:inline">{item.label}</span>
-                  <span className="text-[9px] font-mono-tabular opacity-65 hidden sm:inline">
+                  <span className="text-[9px] font-mono-tabular opacity-70 hidden sm:inline">
                     {item.key}
                   </span>
                 </button>
               );
             })}
 
-            <span className="h-5 w-px bg-slate-800 mx-1" />
+            <span className="h-5 w-px bg-[var(--theme-border)] mx-1" />
 
             {/* Ink Colors */}
             <div className="flex items-center gap-1 px-0.5">
@@ -2191,14 +2167,16 @@ export function TacticalMapView({
                   onClick={() => setInkColor(c.hex)}
                   aria-label={c.label}
                   className={`h-4 w-4 rounded-full transition-transform ${
-                    inkColor === c.hex ? 'scale-125 ring-2 ring-white' : 'opacity-75 hover:opacity-100'
+                    inkColor === c.hex
+                      ? 'scale-125 ring-2 ring-slate-900 dark:ring-white'
+                      : 'opacity-80 hover:opacity-100'
                   }`}
                   style={{ backgroundColor: c.hex }}
                 />
               ))}
             </div>
 
-            <span className="h-5 w-px bg-slate-800 mx-1" />
+            <span className="h-5 w-px bg-[var(--theme-border)] mx-1" />
 
             {/* Undo, Clear Ink & Reset Roster */}
             <button
@@ -2206,7 +2184,7 @@ export function TacticalMapView({
               onClick={handleUndo}
               disabled={undoStack.length === 0}
               title={t('map.action.undo')}
-              className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-35"
+              className="p-1.5 rounded-lg text-slate-700 dark:text-slate-300 hover:bg-slate-500/10 hover:text-slate-950 dark:hover:text-white disabled:opacity-35"
             >
               <Undo2 className="h-3.5 w-3.5" />
             </button>
@@ -2215,7 +2193,7 @@ export function TacticalMapView({
               onClick={handleClearDrawings}
               disabled={strokes.length === 0 && arrows.length === 0 && notes.length === 0}
               title={t('map.action.clearDraw')}
-              className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-rose-300 disabled:opacity-35"
+              className="p-1.5 rounded-lg text-slate-700 dark:text-slate-300 hover:bg-slate-500/10 hover:text-rose-600 dark:hover:text-rose-300 disabled:opacity-35"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
@@ -2223,12 +2201,12 @@ export function TacticalMapView({
               type="button"
               onClick={handleResetFormation}
               title={t('map.action.resetRoster')}
-              className="px-2 py-1 rounded-lg text-[10px] font-semibold text-slate-300 hover:bg-slate-800 hover:text-white whitespace-nowrap"
+              className="px-2 py-1 rounded-lg text-[10px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-500/10 hover:text-slate-950 dark:hover:text-white whitespace-nowrap"
             >
-              {game.id === 'lol' ? '5v5' : '6v6'}
+              {game.teamSize}v{game.teamSize}
             </button>
 
-            <span className="h-5 w-px bg-slate-800 mx-1" />
+            <span className="h-5 w-px bg-[var(--theme-border)] mx-1" />
 
             {/* Crisp Vector Zoom Controls */}
             <div className="flex items-center gap-0.5">
@@ -2237,7 +2215,7 @@ export function TacticalMapView({
                 onClick={() => handleZoomStep(-0.4)}
                 disabled={zoom <= 1}
                 aria-label="Zoom out"
-                className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-35"
+                className="p-1.5 rounded-lg text-slate-700 dark:text-slate-300 hover:bg-slate-500/10 hover:text-slate-950 dark:hover:text-white disabled:opacity-35"
               >
                 <ZoomOut className="h-3.5 w-3.5" />
               </button>
@@ -2245,7 +2223,7 @@ export function TacticalMapView({
                 type="button"
                 onClick={handleResetView}
                 title={t('map.action.resetZoom')}
-                className="px-1.5 py-1 rounded-md font-mono-tabular text-[11px] font-bold text-white hover:bg-slate-800 min-w-[44px] text-center"
+                className="px-1.5 py-1 rounded-md font-mono-tabular text-[11px] font-bold text-slate-900 dark:text-white hover:bg-slate-500/10 min-w-[44px] text-center"
               >
                 {Math.round(zoom * 100)}%
               </button>
@@ -2254,7 +2232,7 @@ export function TacticalMapView({
                 onClick={() => handleZoomStep(0.4)}
                 disabled={zoom >= 4}
                 aria-label="Zoom in"
-                className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-35"
+                className="p-1.5 rounded-lg text-slate-700 dark:text-slate-300 hover:bg-slate-500/10 hover:text-slate-950 dark:hover:text-white disabled:opacity-35"
               >
                 <ZoomIn className="h-3.5 w-3.5" />
               </button>

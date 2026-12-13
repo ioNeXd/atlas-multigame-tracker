@@ -1,0 +1,16 @@
+# Render Blueprint for deploying Atlas as a full-stack Node.js service
+# Connect your GitHub repository in Render (New -> Blueprint) and deploy with zero secrets required.
+services:
+  - type: web
+    name: atlas
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
+    startCommand: npm run start:prod
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"

@@ -52,8 +52,11 @@ jobs:
       - name: Install dependencies (frozen bun.lock)
         run: bun install --frozen-lockfile
 
-      - name: Build for GitHub Pages
-        run: npm run build:gh-pages
+      - name: Build 100% static bundle for GitHub Pages
+        run: |
+          npm run build:gh-pages
+          cp dist/index.html dist/404.html
+          touch dist/.nojekyll
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5

@@ -79,8 +79,8 @@ h1, h2, h3, h4, .font-display {
 }
 
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
@@ -88,10 +88,35 @@ h1, h2, h3, h4, .font-display {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.28);
+  background: rgba(100, 116, 139, 0.35);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.45);
+  background: rgba(100, 116, 139, 0.58);
 }
+
+.tactical-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--game-accent) var(--theme-surface-alt);
+}
+
+.tactical-scrollbar::-webkit-scrollbar {
+  width: 8px;
+}
+
+.tactical-scrollbar::-webkit-scrollbar-track {
+  background: var(--theme-surface-alt);
+  border-radius: 9999px;
+}
+
+.tactical-scrollbar::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--game-accent) 62%, transparent);
+  border-radius: 9999px;
+  border: 2px solid var(--theme-surface-alt);
+}
+
+.tactical-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--game-accent);
+}
+

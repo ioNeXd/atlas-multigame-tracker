@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { resolveStaticAssetUrl } from '../../lib/runtimeMode';
 
 export interface TracedVectorPath {
   d: string;
@@ -33,7 +34,8 @@ async function loadTracedMap(mapName: string): Promise<TracedVectorMap | null> {
   const existing = inflightRequests.get(mapName);
   if (existing) return existing;
 
-  const promise = fetch(`/maps/${mapName}.json`)
+  const baseUrl = (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/';
+  const promise = fetch(resolveStaticAssetUrl(`maps/${mapName}.json`, baseUrl))
     .then(async (res) => {
       if (!res.ok) return null;
       const data = (await res.json()) as TracedVectorMap;

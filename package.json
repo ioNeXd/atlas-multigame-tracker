@@ -1,13 +1,14 @@
 {
   "name": "atlas",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.7.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
+    "start:prod": "NODE_ENV=production tsx server.ts",
     "build": "vite build",
-    "build:gh-pages": "vite build --base=./",
+    "build:gh-pages": "VITE_STATIC_MODE=true vite build --base=./",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",

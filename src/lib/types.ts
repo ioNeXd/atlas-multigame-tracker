@@ -442,6 +442,15 @@ export interface ActiveMatchInfo {
   spectators?: number;
   queueLabel?: string;
   avgRankLabel?: string;
+  /** Origin of this live match entry (e.g. 'Deadlock API Ao Vivo' or 'Referência Meta (Spectator Riot requer chave privada)') */
+  sourceLabel?: string;
+  /** Documentation or API endpoint URL for full transparency */
+  sourceUrl?: string;
+  /** True when the game's official spectator API requires a private key and cards show reference high-elo comps */
+  isSimulated?: boolean;
+  /** Direct external URL where the user can watch live gameplay (e.g. Twitch directory / LoL Esports) */
+  watchUrl?: string;
+  watchLabel?: string;
   team0Heroes: Array<{ name: string; portraitUrl?: string }>;
   team1Heroes: Array<{ name: string; portraitUrl?: string }>;
 }

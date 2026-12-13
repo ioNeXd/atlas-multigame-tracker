@@ -7,6 +7,11 @@ import type {
   PlayerProfileData,
   PlayerSearchHit,
 } from './types';
+import {
+  isJsonContentType,
+  resolveApiEndpointUrl,
+  shouldUseStaticClientFirst,
+} from './runtimeMode';
 
 export const DEFAULT_DDRAGON_VERSION = '16.24.1';
 
@@ -46,10 +51,10 @@ const LOL_ADAPTER: GameAdapter = {
       border: '#1D3250',
     },
     light: {
-      canvas: '#F2F5FA',
-      surface: '#FFFFFF',
-      surfaceAlt: '#E9EFF8',
-      border: '#D1DCEB',
+      canvas: '#DCE8F8',
+      surface: '#ECF3FC',
+      surfaceAlt: '#D0E0F5',
+      border: '#A0BCE0',
     },
   },
   apiProviders: [
@@ -658,10 +663,10 @@ const DEADLOCK_ADAPTER: GameAdapter = {
       border: '#352B23',
     },
     light: {
-      canvas: '#F6F3EE',
-      surface: '#FFFDF9',
-      surfaceAlt: '#EFE9DF',
-      border: '#E0D6C7',
+      canvas: '#EFE0C8',
+      surface: '#F8EFE0',
+      surfaceAlt: '#E5CFAF',
+      border: '#C8AE86',
     },
   },
   apiProviders: [
@@ -1063,56 +1068,90 @@ export const BUILTIN_GAMES: Record<string, GameAdapter> = {
   deadlock: DEADLOCK_ADAPTER,
 };
 
+const VITE_ENV = (import.meta as { env?: { VITE_STATIC_MODE?: string; VITE_API_BASE_URL?: string } })
+  .env;
+const API_BASE_URL = VITE_ENV?.VITE_API_BASE_URL;
+
+// 'unknown': probe /api/* on first call (server-first for Render/Cloud Run/local dev)
+// 'available': Node/Express backend confirmed
+// 'unavailable': 100% static hosting (GitHub Pages / Cloudflare Pages / static preview) — skip /api/* directly
+let backendState: 'unknown' | 'available' | 'unavailable' = shouldUseStaticClientFirst({
+  staticMode: VITE_ENV?.VITE_STATIC_MODE,
+  apiBaseUrl: API_BASE_URL,
+})
+  ? 'unavailable'
+  : 'unknown';
+
+let staticEnginePromise: Promise<typeof import('./gameApiEngine')> | null = null;
+function loadStaticEngine() {
+  if (!staticEnginePromise) {
+    staticEnginePromise = import('./gameApiEngine');
+  }
+  return staticEnginePromise;
+}
+
+async function fetchBackendJson<T>(apiPath: string): Promise<T | null> {
+  if (backendState === 'unavailable') {
+    return null;
+  }
+  try {
+    const res = await fetch(resolveApiEndpointUrl(apiPath, API_BASE_URL), {
+      headers: { Accept: 'application/json' },
+    });
+    if (res.ok && isJsonContentType(res.headers.get('content-type'))) {
+      backendState = 'available';
+      return (await res.json()) as T;
+    }
+    // Static hosts return 404 or HTML fallback pages for /api/* routes
+    if (res.status === 404 || res.status === 405 || !isJsonContentType(res.headers.get('content-type'))) {
+      backendState = 'unavailable';
+    }
+  } catch {
+    if (backendState === 'unknown') {
+      backendState = 'unavailable';
+    }
+  }
+  return null;
+}
+
 export async function syncLiveGameMetadata(
   adapter: GameAdapter,
   providerId: string
 ): Promise<LiveSyncResult> {
   if (adapter.liveApiRoute) {
-    try {
-      const res = await fetch(`${adapter.liveApiRoute}?provider=${encodeURIComponent(providerId)}`);
-      if (res.ok) {
-        const data = (await res.json()) as Record<string, unknown>;
-        return {
-          gameId: adapter.id,
-          provider: providerId,
-          sourceMode: data.sourceMode === 'live' ? 'live' : 'snapshot',
-          patch: String(data.patch || adapter.patch),
-          fullVersion: String(data.fullVersion || adapter.patch),
-          entityCount: Number(data.entityCount ?? adapter.tierList.length),
-          endpoint: String(data.endpoint || 'API Oficial'),
-          heroBannerUrl: typeof data.heroBannerUrl === 'string' ? data.heroBannerUrl : undefined,
-          officialNews: Array.isArray(data.officialNews)
-            ? (data.officialNews as LiveSyncResult['officialNews'])
-            : undefined,
-          syncedAt: String(data.syncedAt || new Date().toISOString()),
-          fromCache: Boolean(data.fromCache),
-        };
-      }
-    } catch {
-      // Fall through to browser CORS-open official endpoint (GitHub Pages mode)
+    const data = await fetchBackendJson<Record<string, unknown>>(
+      `${adapter.liveApiRoute}?provider=${encodeURIComponent(providerId)}`
+    );
+    if (data) {
+      return {
+        gameId: adapter.id,
+        provider: providerId,
+        sourceMode: data.sourceMode === 'live' ? 'live' : 'snapshot',
+        patch: String(data.patch || adapter.patch),
+        fullVersion: String(data.fullVersion || adapter.patch),
+        entityCount: Number(data.entityCount ?? adapter.tierList.length),
+        endpoint: String(data.endpoint || 'API Oficial'),
+        heroBannerUrl: typeof data.heroBannerUrl === 'string' ? data.heroBannerUrl : undefined,
+        officialNews: Array.isArray(data.officialNews)
+          ? (data.officialNews as LiveSyncResult['officialNews'])
+          : undefined,
+        syncedAt: String(data.syncedAt || new Date().toISOString()),
+        fromCache: Boolean(data.fromCache),
+      };
     }
   }
 
-  if (adapter.id === 'lol') {
-    try {
-      const r = await fetch('https://ddragon.leagueoflegends.com/api/versions.json');
-      if (r.ok) {
-        const versions = (await r.json()) as string[];
-        const latest = versions[0] || DEFAULT_DDRAGON_VERSION;
-        return {
-          gameId: 'lol',
-          provider: providerId,
-          sourceMode: 'live',
-          patch: latest.split('.').slice(0, 2).join('.'),
-          fullVersion: latest,
-          entityCount: 173,
-          endpoint: `ddragon.leagueoflegends.com/cdn/${latest}`,
-          syncedAt: new Date().toISOString(),
-        };
-      }
-    } catch {
-      // Static fallback
+  // 100% static browser mode: run the isomorphic CORS-safe API engine directly
+  try {
+    const engine = await loadStaticEngine();
+    if (adapter.id === 'lol') {
+      return await engine.getLolLiveSync(providerId);
     }
+    if (adapter.id === 'deadlock') {
+      return await engine.getDeadlockLiveSync(providerId);
+    }
+  } catch {
+    // Final snapshot fallback below
   }
 
   return {
@@ -1143,19 +1182,34 @@ export async function fetchLiveGameCatalog(
     }
   }
 
+  const backendData = await fetchBackendJson<LiveGameCatalog>(
+    `/api/games/${encodeURIComponent(gameId)}/catalog${forceRefresh ? '?refresh=1' : ''}`
+  );
+  if (backendData) {
+    catalogClientCache.set(gameId, {
+      expiresAt: now + 5 * 60 * 1000,
+      value: backendData,
+    });
+    return backendData;
+  }
+
   try {
-    const url = `/api/games/${encodeURIComponent(gameId)}/catalog${forceRefresh ? '?refresh=1' : ''}`;
-    const res = await fetch(url);
-    if (res.ok) {
-      const data = (await res.json()) as LiveGameCatalog;
+    const engine = await loadStaticEngine();
+    const staticData =
+      gameId === 'lol'
+        ? await engine.getLolCatalog(forceRefresh)
+        : gameId === 'deadlock'
+          ? await engine.getDeadlockCatalog(forceRefresh)
+          : null;
+    if (staticData) {
       catalogClientCache.set(gameId, {
         expiresAt: now + 5 * 60 * 1000,
-        value: data,
+        value: staticData,
       });
-      return data;
+      return staticData;
     }
   } catch {
-    // Graceful static/GitHub Pages fallback
+    // Graceful fallback handled by caller
   }
 
   return null;
@@ -1172,16 +1226,31 @@ export async function fetchLiveHeroDetail(
     return cached.value;
   }
 
+  const backendData = await fetchBackendJson<LiveHeroDetail>(
+    `/api/games/${encodeURIComponent(gameId)}/hero/${encodeURIComponent(heroKeyOrId)}`
+  );
+  if (backendData) {
+    heroDetailClientCache.set(key, {
+      expiresAt: now + 10 * 60 * 1000,
+      value: backendData,
+    });
+    return backendData;
+  }
+
   try {
-    const url = `/api/games/${encodeURIComponent(gameId)}/hero/${encodeURIComponent(heroKeyOrId)}`;
-    const res = await fetch(url);
-    if (res.ok) {
-      const data = (await res.json()) as LiveHeroDetail;
+    const engine = await loadStaticEngine();
+    const staticData =
+      gameId === 'lol'
+        ? await engine.getLolHeroDetail(heroKeyOrId)
+        : gameId === 'deadlock'
+          ? await engine.getDeadlockHeroDetail(heroKeyOrId)
+          : null;
+    if (staticData) {
       heroDetailClientCache.set(key, {
         expiresAt: now + 10 * 60 * 1000,
-        value: data,
+        value: staticData,
       });
-      return data;
+      return staticData;
     }
   } catch {
     // Fallback handled gracefully by HeroDetailView
@@ -1196,13 +1265,21 @@ export async function searchGamePlayers(
 ): Promise<PlayerSearchHit[]> {
   const clean = query.trim();
   if (clean.length < 2) return [];
+
+  const backendData = await fetchBackendJson<{ results?: PlayerSearchHit[] }>(
+    `/api/games/${encodeURIComponent(gameId)}/player-search?q=${encodeURIComponent(clean)}`
+  );
+  if (backendData) {
+    return backendData.results ?? [];
+  }
+
   try {
-    const res = await fetch(
-      `/api/games/${encodeURIComponent(gameId)}/player-search?q=${encodeURIComponent(clean)}`
-    );
-    if (res.ok) {
-      const data = (await res.json()) as { results?: PlayerSearchHit[] };
-      return data.results ?? [];
+    const engine = await loadStaticEngine();
+    if (gameId === 'lol') {
+      return await engine.searchLolPlayers(clean);
+    }
+    if (gameId === 'deadlock') {
+      return await engine.searchDeadlockPlayers(clean);
     }
   } catch {
     // Graceful fallback handled by caller
@@ -1215,16 +1292,25 @@ export async function fetchGamePlayerProfile(
   playerId: string,
   meta?: { name?: string; avatar?: string }
 ): Promise<PlayerProfileData | null> {
+  const qs = new URLSearchParams();
+  if (meta?.name) qs.set('name', meta.name);
+  if (meta?.avatar) qs.set('avatar', meta.avatar);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+
+  const backendData = await fetchBackendJson<PlayerProfileData>(
+    `/api/games/${encodeURIComponent(gameId)}/player/${encodeURIComponent(playerId)}${suffix}`
+  );
+  if (backendData) {
+    return backendData;
+  }
+
   try {
-    const qs = new URLSearchParams();
-    if (meta?.name) qs.set('name', meta.name);
-    if (meta?.avatar) qs.set('avatar', meta.avatar);
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    const res = await fetch(
-      `/api/games/${encodeURIComponent(gameId)}/player/${encodeURIComponent(playerId)}${suffix}`
-    );
-    if (res.ok) {
-      return (await res.json()) as PlayerProfileData;
+    const engine = await loadStaticEngine();
+    if (gameId === 'lol') {
+      return await engine.getLolPlayerProfile(playerId);
+    }
+    if (gameId === 'deadlock') {
+      return await engine.getDeadlockPlayerProfile(playerId, meta);
     }
   } catch {
     // Graceful fallback
@@ -1242,17 +1328,26 @@ export async function fetchGameLeaderboard(
   gameId: string,
   region: string
 ): Promise<{ region: string; entries: LeaderboardEntryInfo[] } | null> {
+  const backendData = await fetchBackendJson<{ region: string; entries: LeaderboardEntryInfo[] }>(
+    `/api/games/${encodeURIComponent(gameId)}/leaderboard/${encodeURIComponent(region)}`
+  );
+  if (backendData) {
+    return backendData;
+  }
+
   try {
-    const res = await fetch(
-      `/api/games/${encodeURIComponent(gameId)}/leaderboard/${encodeURIComponent(region)}`
-    );
-    if (res.ok) {
-      return (await res.json()) as { region: string; entries: LeaderboardEntryInfo[] };
+    const engine = await loadStaticEngine();
+    if (gameId === 'lol') {
+      return await engine.getLolLeaderboard(region);
+    }
+    if (gameId === 'deadlock') {
+      return await engine.getDeadlockLeaderboard(region);
     }
   } catch {
     // Graceful fallback
   }
   return null;
 }
+
 
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Loader2, Radio, Trophy, Users } from 'lucide-react';
+import { Check, Copy, ExternalLink, Info, Loader2, Radio, Trophy, Tv, Users } from 'lucide-react';
 import { fetchGameLeaderboard } from '../lib/gameRegistry';
 import type { GameAdapter, LeaderboardEntryInfo, LiveGameCatalog } from '../lib/types';
 import { HeroPortrait } from './GameAssets';
@@ -46,10 +46,21 @@ export function RankingLiveView({
   const [lbRegion, setLbRegion] = useState<string>(defaultRegion);
   const [lbEntries, setLbEntries] = useState<LeaderboardEntryInfo[]>(liveCatalog?.leaderboard ?? []);
   const [lbLoading, setLbLoading] = useState(false);
+  const [copiedMatchId, setCopiedMatchId] = useState<number | null>(null);
 
   const officialRanks = liveCatalog?.officialRanks ?? [];
   const activeMatches = liveCatalog?.activeMatches ?? [];
   const isLol = game.id === 'lol';
+
+  const handleCopyMatchId = (matchId: number) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(String(matchId)).catch(() => {});
+    }
+    setCopiedMatchId(matchId);
+    window.setTimeout(() => {
+      setCopiedMatchId((curr) => (curr === matchId ? null : curr));
+    }, 1800);
+  };
 
   useEffect(() => {
     const nextDefault = liveCatalog?.leaderboardRegion || regions[0].id;
@@ -334,14 +345,89 @@ export function RankingLiveView({
       {/* TAB 2: LIVE ACTIVE MATCHES */}
       {subTab === 'active' && (
         <section className="space-y-4">
-          <div className="surface-card rounded-xl border p-5">
-            <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-              Partidas de Alto Nível em Andamento ({activeMatches.length})
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Composições {game.teamSize}v{game.teamSize} de alto elo em {game.name} — clique em
-              qualquer {isLol ? 'campeão' : 'herói'} para inspecionar sua página de builds
-            </p>
+          {/* Transparent Origin Disclosure + Direct Watch Links */}
+          <div className="surface-card rounded-xl border p-5 space-y-3">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Partidas de Alto Nível em Andamento ({activeMatches.length})
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                  Composições {game.teamSize}v{game.teamSize} de alto elo em {game.name} — clique em
+                  qualquer {isLol ? 'campeão' : 'herói'} para inspecionar sua página de builds
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <a
+                  href={
+                    isLol
+                      ? 'https://www.twitch.tv/directory/category/league-of-legends'
+                      : `https://www.twitch.tv/directory/category/${encodeURIComponent(game.name.toLowerCase())}`
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#9146FF] text-white hover:bg-[#772CE8] transition-colors whitespace-nowrap"
+                >
+                  <Tv className="h-3.5 w-3.5" />
+                  <span>Lives na Twitch</span>
+                  <ExternalLink className="h-3 w-3 opacity-85" />
+                </a>
+                {isLol && (
+                  <a
+                    href="https://lolesports.com/live"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold surface-alt border text-slate-800 dark:text-slate-100 hover:border-[var(--game-accent)] transition-colors whitespace-nowrap"
+                  >
+                    <Radio className="h-3.5 w-3.5 text-rose-500" />
+                    <span>LoL Esports Ao Vivo</span>
+                    <ExternalLink className="h-3 w-3 opacity-70" />
+                  </a>
+                )}
+              </div>
+            </div>
+
+            <div className="surface-alt rounded-lg border px-3.5 py-2.5 flex items-start gap-2.5 text-xs">
+              <Info
+                className="h-4 w-4 shrink-0 mt-0.5"
+                style={{ color: 'var(--game-accent)' }}
+              />
+              <div className="space-y-0.5 text-slate-700 dark:text-slate-300 leading-relaxed">
+                {activeMatches.some((m) => m.isSimulated) ? (
+                  <>
+                    <p>
+                      <strong className="text-slate-900 dark:text-white">Origem dos dados:</strong>{' '}
+                      A API oficial de Spectator em tempo real da Riot (
+                      <code className="font-mono-tabular text-[11px]">spectator-v5</code>) exige
+                      chave privada de servidor. Por ser 100% aberto e sem chaves privadas, o Atlas
+                      exibe aqui composições de referência do meta Desafiante/Grão-Mestre do Patch{' '}
+                      {liveCatalog?.patch || game.patch} e links diretos para assistir transmissões
+                      reais na <strong>Twitch</strong> e no <strong>LoL Esports</strong>.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p>
+                      <strong className="text-slate-900 dark:text-white">
+                        Origem em tempo real:
+                      </strong>{' '}
+                      Dados puxados diretamente da API pública{' '}
+                      <a
+                        href="https://api.deadlock-api.com/v1/matches/active"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline font-mono-tabular text-[11px]"
+                        style={{ color: 'var(--game-accent)' }}
+                      >
+                        api.deadlock-api.com/v1/matches/active
+                      </a>
+                      . Copie o <strong>Match ID</strong> de qualquer partida abaixo para assistir
+                      dentro do cliente do jogo (aba <em>Watch</em>) ou abra as lives na Twitch.
+                    </p>
+                  </>
+                )}
+              </div>
+            </div>
           </div>
 
           {activeMatches.length === 0 ? (
@@ -356,23 +442,23 @@ export function RankingLiveView({
                   className="surface-card rounded-xl border p-4 space-y-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono-tabular">
-                    <div>
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-semibold text-slate-900 dark:text-white">
                         {am.queueLabel || `Partida #${am.matchId}`}
                       </span>
                       {am.avgRankLabel && (
                         <span
-                          className="ml-2 text-[11px] font-semibold"
+                          className="text-[11px] font-semibold"
                           style={{ color: 'var(--game-accent)' }}
                         >
                           · {am.avgRankLabel}
                         </span>
                       )}
                     </div>
-                    <div className="flex items-center gap-3 text-slate-500 dark:text-slate-400">
+                    <div className="flex items-center gap-3 text-slate-600 dark:text-slate-400">
                       <span>{am.durationMinutes} min</span>
                       {am.spectators !== undefined && am.spectators > 0 && (
-                        <span className="inline-flex items-center gap-1 text-emerald-500">
+                        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
                           <Users className="h-3 w-3" />
                           {am.spectators.toLocaleString('pt-BR')}
                         </span>
@@ -425,6 +511,49 @@ export function RankingLiveView({
                           </button>
                         ))}
                       </div>
+                    </div>
+                  </div>
+
+                  {/* Per-card source transparency & action link */}
+                  <div className="pt-2 border-t border-[var(--theme-border)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-slate-600 dark:text-slate-400 truncate max-w-[65%]">
+                      {am.isSimulated
+                        ? 'Referência de draft · Sem Spectator público'
+                        : `API Ao Vivo · ID #${am.matchId}`}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!am.isSimulated && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopyMatchId(am.matchId)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--theme-border)] surface-alt text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] font-medium"
+                        >
+                          {copiedMatchId === am.matchId ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-500" />
+                              <span>ID copiado</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              <span>Copiar ID</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                      {am.watchUrl && (
+                        <a
+                          href={am.watchUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-semibold hover:underline"
+                          style={{ color: 'var(--game-accent)' }}
+                        >
+                          <Tv className="h-3 w-3" />
+                          <span>{am.watchLabel || 'Assistir na Twitch'}</span>
+                          <ExternalLink className="h-2.5 w-2.5" />
+                        </a>
+                      )}
                     </div>
                   </div>
                 </article>
