@@ -4,15 +4,15 @@ name: Deploy to GitHub Pages
 # First-time setup in your GitHub repository:
 #   Settings -> Pages -> Build and deployment -> Source: "GitHub Actions"
 #
-# Triggered manually by default (Actions -> Deploy to GitHub Pages -> Run workflow)
-# so pushes to `main` never fail before GitHub Pages is enabled in repository settings.
-# Once Pages is enabled, uncomment the `push` block below for automatic deployments.
+# Runs automatically on every push to `main` (or `master`), and can also be
+# triggered manually from Actions -> Deploy to GitHub Pages -> Run workflow.
 
 on:
+  push:
+    branches:
+      - main
+      - master
   workflow_dispatch:
-  # push:
-  #   branches:
-  #     - main
 
 permissions:
   contents: read
