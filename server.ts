@@ -115,13 +115,19 @@ app.get('/api/games/lol/live', async (req, res) => {
 
 app.get('/api/games/lol/player-search', async (req, res) => {
   const q = String(req.query.q || '');
-  const results = await searchLolPlayers(q);
+  const region = typeof req.query.region === 'string' ? req.query.region : undefined;
+  const results = await searchLolPlayers(q, region);
   res.json({ results });
 });
 
 app.get('/api/games/lol/player/:riotId', async (req, res) => {
   try {
-    const profile = await getLolPlayerProfile(String(req.params.riotId || ''));
+    const region = typeof req.query.region === 'string' ? req.query.region : undefined;
+    const forceRefresh = req.query.refresh === '1';
+    const profile = await getLolPlayerProfile(String(req.params.riotId || ''), {
+      region,
+      forceRefresh,
+    });
     res.json(profile);
   } catch (err) {
     sendApiError(res, err, 'Falha ao buscar perfil de League of Legends');
@@ -177,6 +183,7 @@ app.get('/api/games/deadlock/player/:accountId', async (req, res) => {
     const profile = await getDeadlockPlayerProfile(String(req.params.accountId || ''), {
       name: typeof req.query.name === 'string' ? req.query.name : undefined,
       avatar: typeof req.query.avatar === 'string' ? req.query.avatar : undefined,
+      forceRefresh: req.query.refresh === '1',
     });
     res.json(profile);
   } catch (err) {

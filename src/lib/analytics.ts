@@ -972,10 +972,8 @@ export function buildLocalPlayerProfile(
     };
   });
 
-  const combinedMatches =
-    liveCatalog?.liveMatches && liveCatalog.liveMatches.length > 0
-      ? [...liveCatalog.liveMatches, ...game.matches]
-      : game.matches;
+  // Never inject hardcoded game.matches or unrelated global liveCatalog.liveMatches into a player's history
+  const combinedMatches: MatchRecord[] = [];
 
   const avgDeaths = Number((3.6 + (hash % 18) * 0.1).toFixed(1));
   const avgKills = Number((adjustedKda * avgDeaths * 0.52).toFixed(1));
@@ -1123,6 +1121,57 @@ export function steamAccountIdToProfileUrl(identifierOrUrl?: string): string | n
     if (/^[a-zA-Z0-9_-]{2,32}$/.test(vanity)) {
       return `https://steamcommunity.com/search/users/#text=${encodeURIComponent(vanity)}`;
     }
+  }
+  return null;
+}
+
+/**
+ * Normalizes a Deadlock Steam identifier (Steam3 account_id, "steam:12345", or 17-digit Steam64)
+ * into a canonical numeric Steam3 account_id string. Returns null if not numeric.
+ */
+export function normalizeDeadlockAccountId(input?: string): string | null {
+  if (!input) return null;
+  const clean = input.trim().replace(/^steam:/i, '').trim();
+  if (/^\d{17}$/.test(clean)) {
+    try {
+      const diff = BigInt(clean) - STEAM64_OFFSET;
+      if (diff > 0n && diff <= 4294967295n) {
+        return diff.toString();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  if (/^\d{1,12}$/.test(clean)) {
+    return clean;
+  }
+  return null;
+}
+
+/**
+ * Picks the exact or closest matching Steam search hit for a query so linking/syncing
+ * never accidentally attaches an unrelated player's account_id.
+ */
+export function selectBestSteamSearchHit<T extends { id: string; displayName: string }>(
+  hits: T[],
+  rawQuery: string
+): T | null {
+  if (!hits.length) return null;
+  const clean = rawQuery.trim().replace(/^steam:/i, '').trim();
+  const normalizedId = normalizeDeadlockAccountId(clean);
+  if (normalizedId) {
+    const byId = hits.find((h) => h.id === normalizedId);
+    if (byId) return byId;
+  }
+  const lower = clean.toLowerCase();
+  const exactName = hits.find((h) => h.displayName.trim().toLowerCase() === lower);
+  if (exactName) return exactName;
+  const prefixName = hits.find((h) => h.displayName.trim().toLowerCase().startsWith(lower));
+  if (prefixName) return prefixName;
+  if (lower.length >= 3) {
+    const containsName = hits.find((h) => h.displayName.trim().toLowerCase().includes(lower));
+    if (containsName) return containsName;
   }
   return null;
 }
@@ -3117,11 +3166,40 @@ export function buildAccountScopedMatches(
   games: GameAdapter[],
   accounts: LinkedAccount[],
   liveCatalogs?: Record<string, LiveGameCatalog>,
-  activeProfileId?: string
+  activeProfileId?: string,
+  livePlayerProfiles?: Record<string, PlayerProfileData>
 ): Record<string, MatchRecord[]> {
   const now = Date.now();
   const DAY = 24 * 60 * 60 * 1000;
   const map: Record<string, MatchRecord[]> = {};
+
+  // STRICT REAL-PLAYER MODE: when livePlayerProfiles map is supplied by the app shell,
+  // use ONLY the real fetched matches belonging to the user's linked accounts — NEVER
+  // fall back to hardcoded game.matches or random global liveCatalogs.liveMatches.
+  if (livePlayerProfiles !== undefined) {
+    for (const game of games) {
+      const gameAccounts = accounts.filter((a) => a.gameId === game.id);
+      if (gameAccounts.length === 0) continue;
+
+      const seen = new Set<string>();
+      const realMatches: MatchRecord[] = [];
+      for (const acc of gameAccounts) {
+        const direct =
+          livePlayerProfiles[acc.id] ??
+          livePlayerProfiles[`${acc.gameId}:${acc.identifier.toLowerCase()}`];
+        if (!direct?.matches?.length) continue;
+        for (const m of direct.matches) {
+          if (!seen.has(m.id)) {
+            seen.add(m.id);
+            realMatches.push(m);
+          }
+        }
+      }
+      realMatches.sort((a, b) => b.timestampMs - a.timestampMs);
+      map[game.id] = realMatches;
+    }
+    return map;
+  }
 
   for (const game of games) {
     const gameAccounts = accounts.filter((a) => a.gameId === game.id);
@@ -3349,6 +3427,397 @@ export function computeSquareStageSize(
   if (fitted <= 0) return minSize;
   return Math.max(minSize, fitted);
 }
+
+export const OPGG_SUPPORTED_REGIONS = [
+  'br',
+  'na',
+  'euw',
+  'kr',
+  'las',
+  'lan',
+  'eune',
+  'oce',
+  'jp',
+  'tr',
+  'ru',
+] as const;
+
+export type OpggRegionCode = (typeof OPGG_SUPPORTED_REGIONS)[number];
+
+const REGION_ALIAS_TO_OPGG: Record<string, OpggRegionCode> = {
+  BR: 'br',
+  BR1: 'br',
+  NA: 'na',
+  NA1: 'na',
+  EUW: 'euw',
+  EUW1: 'euw',
+  KR: 'kr',
+  KR1: 'kr',
+  LA2: 'las',
+  LAS: 'las',
+  LA1: 'lan',
+  LAN: 'lan',
+  EUN1: 'eune',
+  EUNE: 'eune',
+  OC1: 'oce',
+  OCE: 'oce',
+  JP1: 'jp',
+  JP: 'jp',
+  TR1: 'tr',
+  TR: 'tr',
+  RU: 'ru',
+};
+
+const OPGG_TO_RIOT_REGION: Record<OpggRegionCode, string> = {
+  br: 'BR1',
+  na: 'NA1',
+  euw: 'EUW1',
+  kr: 'KR',
+  las: 'LA2',
+  lan: 'LA1',
+  eune: 'EUN1',
+  oce: 'OC1',
+  jp: 'JP1',
+  tr: 'TR1',
+  ru: 'RU',
+};
+
+export function normalizeLolRegionToOpgg(region?: string | null): OpggRegionCode | undefined {
+  if (!region) return undefined;
+  const clean = region.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!clean || clean === 'AUTO') return undefined;
+  return REGION_ALIAS_TO_OPGG[clean];
+}
+
+export function opggRegionToRiotCode(opggRegion: string): string {
+  const norm = normalizeLolRegionToOpgg(opggRegion);
+  return norm ? OPGG_TO_RIOT_REGION[norm] : 'BR1';
+}
+
+export interface ParsedLolPlayerQuery {
+  gameName: string;
+  tagLine: string;
+  hasExplicitTag: boolean;
+  regionHint?: OpggRegionCode;
+}
+
+/**
+ * Parses Riot IDs ("frostty#last", "Hide on bush#KR1") and pasted OP.GG profile URLs
+ * ("https://op.gg/lol/summoners/br/frostty-last") without ever confusing custom taglines
+ * like "#last" with a Riot server region.
+ */
+export function parseLolPlayerQuery(
+  rawInput: string,
+  explicitRegion?: string
+): ParsedLolPlayerQuery | null {
+  const trimmed = String(rawInput || '').trim();
+  if (trimmed.length < 2) return null;
+
+  const explicitOpgg = normalizeLolRegionToOpgg(explicitRegion);
+
+  // 1. Direct OP.GG URL paste: https://op.gg/lol/summoners/br/frostty-last
+  const opggUrlMatch = trimmed.match(
+    /op\.gg\/(?:[a-z]{2}\/)?lol\/summoners\/([a-z0-9]+)\/([^/?#]+)/i
+  );
+  if (opggUrlMatch) {
+    const urlRegion = normalizeLolRegionToOpgg(opggUrlMatch[1]) ?? explicitOpgg ?? 'br';
+    let slug = opggUrlMatch[2];
+    try {
+      slug = decodeURIComponent(slug);
+    } catch {
+      // keep raw slug
+    }
+    const dashIdx = slug.lastIndexOf('-');
+    if (dashIdx > 0 && dashIdx < slug.length - 1) {
+      const gameName = slug.slice(0, dashIdx).trim();
+      const tagLine = slug.slice(dashIdx + 1).trim();
+      if (gameName && tagLine) {
+        return {
+          gameName,
+          tagLine,
+          hasExplicitTag: true,
+          regionHint: explicitOpgg ?? urlRegion,
+        };
+      }
+    }
+  }
+
+  // 2. Standard Riot ID with hashtag: "frostty#last"
+  const hashIdx = trimmed.indexOf('#');
+  if (hashIdx > 0) {
+    const gameName = trimmed.slice(0, hashIdx).trim();
+    const tagLine = trimmed.slice(hashIdx + 1).trim();
+    if (!gameName) return null;
+    const tagRegionHint = normalizeLolRegionToOpgg(tagLine);
+    return {
+      gameName,
+      tagLine: tagLine || 'BR1',
+      hasExplicitTag: tagLine.length > 0,
+      regionHint: explicitOpgg ?? tagRegionHint,
+    };
+  }
+
+  // 3. Name only (no #tag yet)
+  return {
+    gameName: trimmed,
+    tagLine: '',
+    hasExplicitTag: false,
+    regionHint: explicitOpgg,
+  };
+}
+
+/**
+ * Builds an official OP.GG summoner URL using strictly validated server codes.
+ */
+export function buildOpggProfileUrl(
+  region: string,
+  gameName: string,
+  tagLine: string
+): string {
+  const opggRegion = normalizeLolRegionToOpgg(region) ?? 'br';
+  const cleanName = gameName.trim();
+  const cleanTag = (tagLine || opggRegionToRiotCode(opggRegion)).trim();
+  return `https://op.gg/lol/summoners/${opggRegion}/${encodeURIComponent(cleanName)}-${encodeURIComponent(cleanTag)}`;
+}
+
+const ENGLISH_TIER_TO_PTBR: Record<string, string> = {
+  IRON: 'Ferro',
+  BRONZE: 'Bronze',
+  SILVER: 'Prata',
+  GOLD: 'Ouro',
+  PLATINUM: 'Platina',
+  EMERALD: 'Esmeralda',
+  DIAMOND: 'Diamante',
+  MASTER: 'Mestre',
+  GRANDMASTER: 'Grão-Mestre',
+  CHALLENGER: 'Desafiante',
+};
+
+const DIVISION_NUM_TO_ROMAN: Record<string, string> = {
+  '1': 'I',
+  '2': 'II',
+  '3': 'III',
+  '4': 'IV',
+  I: 'I',
+  II: 'II',
+  III: 'III',
+  IV: 'IV',
+};
+
+export function translateLolTierToPtBr(tierRaw?: string, divisionRaw?: string): string {
+  if (!tierRaw) return 'Sem Ranque';
+  const upper = tierRaw.trim().toUpperCase();
+  const ptTier = ENGLISH_TIER_TO_PTBR[upper];
+  if (!ptTier) return tierRaw.trim();
+  if (upper === 'MASTER' || upper === 'GRANDMASTER' || upper === 'CHALLENGER') {
+    return ptTier;
+  }
+  const div = divisionRaw ? DIVISION_NUM_TO_ROMAN[divisionRaw.trim().toUpperCase()] : undefined;
+  return div ? `${ptTier} ${div}` : ptTier;
+}
+
+export interface ParsedOpggChampionStat {
+  name: string;
+  wins: number;
+  losses: number;
+  winRate: number;
+}
+
+export interface ParsedOpggRecentMatch {
+  matchId: string;
+  startTimeIso: string;
+  queueType: string;
+  champion: string;
+  result: 'win' | 'loss';
+  kills: number;
+  deaths: number;
+  assists: number;
+  cs: number;
+  opScore?: number;
+}
+
+export interface ParsedOpggSummonerData {
+  riotId: string;
+  gameName: string;
+  tagLine: string;
+  opggRegion: OpggRegionCode;
+  riotRegion: string;
+  profileUrl: string;
+  avatarUrl?: string;
+  rankLabel: string;
+  lp: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  dateModified?: string;
+  topChampions: ParsedOpggChampionStat[];
+  recentMatches: ParsedOpggRecentMatch[];
+}
+
+/**
+ * Pure parser for OP.GG's Schema.org JSON-LD + meta tags on public summoner pages.
+ * Extracts authentic Riot profile icon, rank/LP, season W/L, top champions, and recent matches.
+ */
+export function parseOpggSummonerHtml(
+  html: string,
+  fallbackRegion: string,
+  fallbackName: string,
+  fallbackTag: string
+): ParsedOpggSummonerData | null {
+  if (!html || html.length < 200) return null;
+
+  const ldMatch = html.match(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (!ldMatch?.[1]) return null;
+
+  let graph: Array<Record<string, unknown>> = [];
+  try {
+    const parsed = JSON.parse(ldMatch[1]) as { '@graph'?: Array<Record<string, unknown>> };
+    if (Array.isArray(parsed['@graph'])) {
+      graph = parsed['@graph'];
+    }
+  } catch {
+    return null;
+  }
+
+  const person = graph.find((node) => node['@type'] === 'Person');
+  const dataset = graph.find((node) => node['@type'] === 'Dataset');
+  const itemList = graph.find((node) => node['@type'] === 'ItemList');
+  if (!person) return null;
+
+  const identifiers = Array.isArray(person.identifier)
+    ? (person.identifier as Array<{ name?: string; value?: string }>)
+    : [];
+  const getIdent = (k: string) =>
+    identifiers.find((item) => item?.name?.toLowerCase() === k.toLowerCase())?.value;
+
+  const opggRegion =
+    normalizeLolRegionToOpgg(getIdent('region') || fallbackRegion) ?? 'br';
+  const riotRegion = opggRegionToRiotCode(opggRegion);
+  const fullName = typeof person.name === 'string' && person.name.includes('#')
+    ? person.name.trim()
+    : `${fallbackName}#${fallbackTag}`;
+  const [parsedGameName, parsedTagLine] = fullName.split('#');
+  const gameName = (parsedGameName || fallbackName).trim();
+  const tagLine = (parsedTagLine || getIdent('tagline') || fallbackTag).trim();
+  const avatarUrl = typeof person.image === 'string' ? person.image : undefined;
+  const profileUrl = buildOpggProfileUrl(opggRegion, gameName, tagLine);
+
+  const metaDescMatch = html.match(/<meta[^>]*name=["']description["'][^>]*content=["']([^"']*)["']/i);
+  const metaDesc = metaDescMatch?.[1] ?? '';
+  const datasetDesc = typeof dataset?.description === 'string' ? dataset.description : '';
+  const combinedDesc = `${metaDesc} ${datasetDesc}`;
+
+  let rankLabel = 'Sem Ranque';
+  let lp = 0;
+  let wins = 0;
+  let losses = 0;
+  let winRate = 0;
+
+  // Pattern from OP.GG Dataset description:
+  // "current SOLORANKED rank is platinum 4 Division 4 93 LP with 264 wins, 269 losses, and a 50% win rate."
+  const datasetRankMatch = datasetDesc.match(
+    /rank is\s+([a-zA-Z]+)(?:\s+(\d+|I{1,3}|IV))?(?:\s+Division\s+(\d+|I{1,3}|IV))?\s+(\d+)\s*LP\s+with\s+(\d+)\s+wins?,\s+(\d+)\s+loss(?:es)?,\s+and\s+a\s+(\d+(?:\.\d+)?)%\s+win\s+rate/i
+  );
+  if (datasetRankMatch) {
+    rankLabel = translateLolTierToPtBr(datasetRankMatch[1], datasetRankMatch[2] || datasetRankMatch[3]);
+    lp = Number(datasetRankMatch[4]) || 0;
+    wins = Number(datasetRankMatch[5]) || 0;
+    losses = Number(datasetRankMatch[6]) || 0;
+    winRate = Number(datasetRankMatch[7]) || 0;
+  } else {
+    // Fallback pattern from meta description: "Platinum 4 93 LP / 264Win 269Lose Win rate 50%"
+    const metaRankMatch = combinedDesc.match(
+      /\/\s*([a-zA-Z]+)(?:\s+(\d+|I{1,3}|IV))?\s+(\d+)\s*LP\s*\/\s*(\d+)Win\s+(\d+)Lose\s+Win rate\s+(\d+(?:\.\d+)?)%/i
+    );
+    if (metaRankMatch) {
+      rankLabel = translateLolTierToPtBr(metaRankMatch[1], metaRankMatch[2]);
+      lp = Number(metaRankMatch[3]) || 0;
+      wins = Number(metaRankMatch[4]) || 0;
+      losses = Number(metaRankMatch[5]) || 0;
+      winRate = Number(metaRankMatch[6]) || 0;
+    }
+  }
+
+  // Parse season top champions from meta description:
+  // "Draven - 89Win 74Lose Win rate 55%, Irelia - 38Win 30Lose Win rate 56%"
+  const topChampions: ParsedOpggChampionStat[] = [];
+  const champRegex = /([A-Za-z' .&]+?)\s*-\s*(\d+)Win\s+(\d+)Lose\s+Win rate\s+(\d+(?:\.\d+)?)%/gi;
+  for (const m of metaDesc.matchAll(champRegex)) {
+    const cleanChamp = m[1].replace(/^[/,\s]+/, '').trim();
+    if (!cleanChamp || cleanChamp.length > 30) continue;
+    topChampions.push({
+      name: cleanChamp,
+      wins: Number(m[2]) || 0,
+      losses: Number(m[3]) || 0,
+      winRate: Number(m[4]) || 0,
+    });
+  }
+
+  // Parse recent matches from Schema.org ItemList
+  const recentMatches: ParsedOpggRecentMatch[] = [];
+  const rawElements = Array.isArray(itemList?.itemListElement)
+    ? (itemList.itemListElement as Array<{ item?: Record<string, unknown> }>)
+    : [];
+
+  for (const el of rawElements) {
+    const item = el?.item;
+    if (!item || !Array.isArray(item.additionalProperty)) continue;
+    const props = item.additionalProperty as Array<{ name?: string; value?: unknown }>;
+    const prop = (name: string) => props.find((p) => p?.name === name)?.value;
+
+    const champion = String(prop('champion') || '').trim();
+    if (!champion) continue;
+    const rawResult = String(prop('result') || '').toUpperCase();
+    const kills = Number(prop('kills')) || 0;
+    const deaths = Number(prop('deaths')) || 0;
+    const assists = Number(prop('assists')) || 0;
+    const cs = Number(prop('cs')) || 0;
+    const rawOpScore = Number(prop('opScore'));
+    const matchId = String(prop('matchId') || `opgg-${recentMatches.length + 1}`);
+    const queueType = String(prop('queueType') || 'SOLORANKED');
+    const startTimeIso =
+      typeof item.startTime === 'string' ? item.startTime : new Date().toISOString();
+
+    recentMatches.push({
+      matchId,
+      startTimeIso,
+      queueType,
+      champion,
+      result: rawResult === 'WIN' ? 'win' : 'loss',
+      kills,
+      deaths,
+      assists,
+      cs,
+      opScore: Number.isFinite(rawOpScore) && rawOpScore > 0 ? rawOpScore : undefined,
+    });
+  }
+
+  // Compute fallback W/L from recent matches if unranked in SoloQ
+  if (wins + losses === 0 && recentMatches.length > 0) {
+    wins = recentMatches.filter((m) => m.result === 'win').length;
+    losses = recentMatches.length - wins;
+    winRate = Number(((wins / recentMatches.length) * 100).toFixed(1));
+  }
+
+  return {
+    riotId: `${gameName}#${tagLine}`,
+    gameName,
+    tagLine,
+    opggRegion,
+    riotRegion,
+    profileUrl,
+    avatarUrl,
+    rankLabel,
+    lp,
+    wins,
+    losses,
+    winRate,
+    dateModified: typeof dataset?.dateModified === 'string' ? dataset.dateModified : undefined,
+    topChampions,
+    recentMatches,
+  };
+}
+
 
 
 

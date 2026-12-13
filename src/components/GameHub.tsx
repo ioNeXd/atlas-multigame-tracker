@@ -8,6 +8,7 @@ import type {
   LinkedAccount,
   LiveGameCatalog,
   LiveSyncResult,
+  PlayerProfileData,
   TierEntry,
 } from '../lib/types';
 import { DraftSimulatorView } from './DraftSimulatorView';
@@ -26,7 +27,19 @@ interface GameHubProps {
   preferredApiId: string | undefined;
   onChangePreferredApi: (gameId: string, providerId: string) => void;
   linkedAccounts: LinkedAccount[];
+  livePlayerProfiles?: Record<string, PlayerProfileData>;
+  syncingAccountIds?: Record<string, boolean>;
+  accountSyncErrors?: Record<string, string>;
+  onRefreshAccountLive?: (account: LinkedAccount, forceRefresh?: boolean) => Promise<unknown>;
+  onCacheLiveProfile?: (account: LinkedAccount, profile: PlayerProfileData) => void;
   themeMode: 'dark' | 'light';
+  initialInspectTarget?: {
+    id: string;
+    name: string;
+    region?: string;
+    avatarUrl?: string;
+    ts: number;
+  } | null;
   onOpenAccountModal: () => void;
   onAddAccount: (account: LinkedAccount) => void;
 }
@@ -49,7 +62,13 @@ export function GameHub({
   preferredApiId,
   onChangePreferredApi,
   linkedAccounts,
+  livePlayerProfiles,
+  syncingAccountIds,
+  accountSyncErrors,
+  onRefreshAccountLive,
+  onCacheLiveProfile,
   themeMode,
+  initialInspectTarget,
   onOpenAccountModal,
   onAddAccount,
 }: GameHubProps) {
@@ -70,8 +89,10 @@ export function GameHub({
   const [externalInspectTarget, setExternalInspectTarget] = useState<{
     id: string;
     name: string;
+    region?: string;
+    avatarUrl?: string;
     ts: number;
-  } | null>(null);
+  } | null>(() => initialInspectTarget ?? null);
 
   const rankedProviders = useMemo(
     () => rankApiProviders(game.apiProviders).slice(0, 5),
@@ -85,8 +106,16 @@ export function GameHub({
     setSelectedHeroState(null);
     setActiveTab('profile');
     setLogoFailed(false);
-    setExternalInspectTarget(null);
+    setExternalInspectTarget(initialInspectTarget ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [game.id]);
+
+  useEffect(() => {
+    if (!initialInspectTarget) return;
+    setSelectedHeroState(null);
+    setActiveTab('profile');
+    setExternalInspectTarget(initialInspectTarget);
+  }, [initialInspectTarget?.id, initialInspectTarget?.ts]);
 
   useEffect(() => {
     let cancelled = false;
@@ -117,6 +146,9 @@ export function GameHub({
     Promise.all([
       syncLiveGameMetadata(game, activeProvider?.id ?? 'default'),
       fetchLiveGameCatalog(game.id, true),
+      ...(onRefreshAccountLive
+        ? linkedAccounts.map((acc) => onRefreshAccountLive(acc, true))
+        : []),
     ])
       .then(([syncRes, catalogRes]) => {
         setLiveSync(syncRes);
@@ -331,6 +363,11 @@ export function GameHub({
                 liveCatalog={currentCatalog}
                 activeProvider={activeProvider}
                 linkedAccounts={linkedAccounts}
+                livePlayerProfiles={livePlayerProfiles}
+                syncingAccountIds={syncingAccountIds}
+                accountSyncErrors={accountSyncErrors}
+                onRefreshAccountLive={onRefreshAccountLive}
+                onCacheLiveProfile={onCacheLiveProfile}
                 themeMode={themeMode}
                 ddragonVersion={ddragonVersion}
                 externalInspectTarget={externalInspectTarget}

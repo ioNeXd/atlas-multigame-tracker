@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Compass,
   Cookie,
   Layers,
   LayoutDashboard,
+  Loader2,
   Search,
   Sparkles,
   UserPlus,
@@ -14,7 +15,13 @@ import {
   computeCrossGameComparison,
   getSupportedGamesSummary,
 } from '../lib/analytics';
-import type { GameAdapter, LinkedAccount } from '../lib/types';
+import { searchGamePlayers } from '../lib/gameRegistry';
+import type {
+  GameAdapter,
+  LinkedAccount,
+  PlayerProfileData,
+  PlayerSearchHit,
+} from '../lib/types';
 import { useI18n } from '../i18n/I18nContext';
 import { AtlasLogo } from './AtlasLogo';
 import { RankEmblem } from './GameAssets';
@@ -22,20 +29,32 @@ import { RankEmblem } from './GameAssets';
 interface AtlasHubProps {
   games: GameAdapter[];
   accounts: LinkedAccount[];
+  livePlayerProfiles?: Record<string, PlayerProfileData>;
   onSelectGame: (gameId: string) => void;
+  onInspectPlayer?: (gameId: string, hit: PlayerSearchHit) => void;
   onOpenUnifiedDashboard: () => void;
   onOpenAccountModal: () => void;
+}
+
+interface HubPlayerSearchEntry {
+  gameId: string;
+  gameShortName: string;
+  hit: PlayerSearchHit;
 }
 
 export function AtlasHub({
   games,
   accounts,
+  livePlayerProfiles,
   onSelectGame,
+  onInspectPlayer,
   onOpenUnifiedDashboard,
   onOpenAccountModal,
 }: AtlasHubProps) {
   const { t } = useI18n();
   const [searchQuery, setSearchQuery] = useState('');
+  const [livePlayerHits, setLivePlayerHits] = useState<HubPlayerSearchEntry[]>([]);
+  const [searchingPlayers, setSearchingPlayers] = useState(false);
 
   const gamesSummary = useMemo(
     () => getSupportedGamesSummary(games, accounts),
@@ -43,9 +62,68 @@ export function AtlasHub({
   );
 
   const unifiedSnapshot = useMemo(() => {
-    const matchesByGame = buildAccountScopedMatches(games, accounts);
+    const matchesByGame = buildAccountScopedMatches(
+      games,
+      accounts,
+      undefined,
+      undefined,
+      livePlayerProfiles ?? {}
+    );
     return computeCrossGameComparison(games, accounts, matchesByGame);
-  }, [games, accounts]);
+  }, [games, accounts, livePlayerProfiles]);
+
+  // Debounced live multi-game player search (Riot ID / OP.GG URL for LoL + Steam ID/nick for Deadlock)
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setLivePlayerHits([]);
+      setSearchingPlayers(false);
+      return;
+    }
+
+    const looksLikeLolOnly = q.includes('#') || /op\.gg\/lol\/summoners/i.test(q);
+    const looksLikeSteamNumericOnly = /^\d{4,12}$/.test(q);
+    const targetGames = games.filter((g) => {
+      if (looksLikeLolOnly) return g.id === 'lol';
+      if (looksLikeSteamNumericOnly) return g.id === 'deadlock';
+      return true;
+    });
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      setSearchingPlayers(true);
+      Promise.allSettled(
+        targetGames.map(async (g) => {
+          const hits = await searchGamePlayers(g.id, q);
+          return hits.slice(0, 4).map((hit) => ({
+            gameId: g.id,
+            gameShortName: g.shortName,
+            hit,
+          }));
+        })
+      )
+        .then((settled) => {
+          if (cancelled) return;
+          const merged: HubPlayerSearchEntry[] = [];
+          for (const res of settled) {
+            if (res.status === 'fulfilled') {
+              merged.push(...res.value);
+            }
+          }
+          setLivePlayerHits(merged);
+        })
+        .finally(() => {
+          if (!cancelled) setSearchingPlayers(false);
+        });
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      setSearchingPlayers(false);
+    };
+  }, [searchQuery, games]);
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -69,6 +147,47 @@ export function AtlasHub({
 
     return { matchedGames, matchedAccounts };
   }, [searchQuery, games, accounts]);
+
+  const handleSelectPlayerHit = (entry: HubPlayerSearchEntry) => {
+    if (onInspectPlayer) {
+      onInspectPlayer(entry.gameId, entry.hit);
+    } else {
+      onSelectGame(entry.gameId);
+    }
+  };
+
+  const handleHubSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = searchQuery.trim();
+    if (q.length < 2) return;
+
+    if (livePlayerHits.length > 0) {
+      handleSelectPlayerHit(livePlayerHits[0]);
+      return;
+    }
+
+    if (searchResults?.matchedGames[0]) {
+      onSelectGame(searchResults.matchedGames[0].id);
+      return;
+    }
+
+    if ((q.includes('#') || /op\.gg\/lol\/summoners/i.test(q)) && onInspectPlayer) {
+      onInspectPlayer('lol', {
+        id: q,
+        displayName: q,
+        subtitle: 'Riot ID · OP.GG',
+      });
+      return;
+    }
+
+    if (/^\d{4,12}$/.test(q) && onInspectPlayer) {
+      onInspectPlayer('deadlock', {
+        id: q,
+        displayName: `Steam #${q}`,
+        subtitle: `Account ID ${q}`,
+      });
+    }
+  };
 
   return (
     <div className="space-y-8">
@@ -132,7 +251,7 @@ export function AtlasHub({
           </div>
 
           {/* Global Search Box */}
-          <div className="w-full lg:w-96 shrink-0 space-y-2">
+          <form onSubmit={handleHubSearchSubmit} className="w-full lg:w-96 shrink-0 space-y-2">
             <label
               htmlFor="atlas-hub-search"
               className="block text-xs font-medium text-slate-500 dark:text-slate-400"
@@ -140,7 +259,11 @@ export function AtlasHub({
               {t('hub.searchLabel')}
             </label>
             <div className="relative">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+              {searchingPlayers ? (
+                <Loader2 className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400 animate-spin" />
+              ) : (
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+              )}
               <input
                 id="atlas-hub-search"
                 type="search"
@@ -153,15 +276,69 @@ export function AtlasHub({
 
             {searchResults && (
               <div className="surface-alt rounded-lg border p-3 space-y-2.5">
-                {searchResults.matchedGames.length === 0 &&
-                searchResults.matchedAccounts.length === 0 ? (
+                {searchingPlayers && livePlayerHits.length === 0 && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    <span>Buscando jogadores ao vivo em LoL (OP.GG) e Deadlock...</span>
+                  </p>
+                )}
+
+                {!searchingPlayers &&
+                searchResults.matchedGames.length === 0 &&
+                searchResults.matchedAccounts.length === 0 &&
+                livePlayerHits.length === 0 ? (
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Nenhum jogo ou conta encontrada para &ldquo;{searchQuery}&rdquo;.
+                    Nenhum jogo ou jogador encontrado para &ldquo;{searchQuery}&rdquo;. Para League of Legends, informe Nome#Tag (ex: frostty#last).
                   </p>
                 ) : (
                   <>
-                    {searchResults.matchedGames.length > 0 && (
+                    {livePlayerHits.length > 0 && (
                       <div className="space-y-1">
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                          Jogadores encontrados
+                        </p>
+                        {livePlayerHits.map((entry) => (
+                          <button
+                            key={`${entry.gameId}:${entry.hit.id}:${entry.hit.region ?? ''}`}
+                            type="button"
+                            onClick={() => handleSelectPlayerHit(entry)}
+                            className="w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-md text-left hover:bg-slate-500/10 transition-colors"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {entry.hit.avatarUrl ? (
+                                <img
+                                  src={entry.hit.avatarUrl}
+                                  alt={entry.hit.displayName}
+                                  referrerPolicy="no-referrer"
+                                  className="h-7 w-7 rounded-md object-cover border border-[var(--theme-border)] shrink-0"
+                                />
+                              ) : (
+                                <div className="h-7 w-7 rounded-md surface-card border flex items-center justify-center text-[10px] font-bold text-slate-500 shrink-0">
+                                  {entry.hit.displayName.slice(0, 2).toUpperCase()}
+                                </div>
+                              )}
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {entry.hit.displayName}{' '}
+                                  <span className="font-normal text-[11px] text-slate-500 dark:text-slate-400">
+                                    · {entry.gameShortName}
+                                  </span>
+                                </p>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                  {entry.hit.subtitle}
+                                </p>
+                              </div>
+                            </div>
+                            <ArrowRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {searchResults.matchedGames.length > 0 && (
+                      <div
+                        className={`space-y-1 ${livePlayerHits.length > 0 ? 'pt-1 border-t border-[var(--theme-border)]' : ''}`}
+                      >
                         <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                           Jogos suportados
                         </p>
@@ -211,7 +388,7 @@ export function AtlasHub({
                 )}
               </div>
             )}
-          </div>
+          </form>
         </div>
       </section>
 

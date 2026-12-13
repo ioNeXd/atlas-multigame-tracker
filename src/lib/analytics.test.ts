@@ -23,6 +23,7 @@ import {
   buildGameAccountIdentifier,
   buildLocalPlayerProfile,
   buildMatchMultiSeriesTimeline,
+  buildOpggProfileUrl,
   pickNextUnlinkedGameId,
   splitRiotIdInput,
   calculateKda,
@@ -56,8 +57,14 @@ import {
   inferLolChampionLanes,
   mapZScoreToTier,
   DEADLOCK_MAP_DIAMETER_METERS,
+  normalizeDeadlockAccountId,
+  normalizeLolRegionToOpgg,
+  opggRegionToRiotCode,
   paginateItems,
+  parseLolPlayerQuery,
+  parseOpggSummonerHtml,
   parsePatchBalanceChanges,
+  selectBestSteamSearchHit,
   projectDeadlockObjectivePosition,
   projectDeadlockWorldCoords,
   rankApiProviders,
@@ -66,6 +73,7 @@ import {
   resolveOfficialAbilityShape,
   resolveParticipantItem,
   steamAccountIdToProfileUrl,
+  translateLolTierToPtBr,
 } from './analytics';
 import {
   PROFILE_COOKIE_NAME,
@@ -1032,9 +1040,9 @@ test('buildAccountScopedMatches updates Sequência recente when switching profil
   assert.ok(dlComp.recentForm.length > 0);
 });
 
-test('Atlas exposes semantic version v0.7 and modular i18n registry with 100% EN & PT-BR coverage', () => {
-  assert.equal(ATLAS_VERSION, '0.7');
-  assert.equal(ATLAS_VERSION_LABEL, 'v0.7');
+test('Atlas exposes semantic version v0.8.1 and modular i18n registry with 100% EN & PT-BR coverage', () => {
+  assert.equal(ATLAS_VERSION, '0.8.1');
+  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.1');
 
   const codes = REGISTERED_LOCALES.map((l) => l.code);
   assert.ok(codes.includes('pt-BR'));
@@ -1201,5 +1209,197 @@ test('LoL and Deadlock Light Modes invert their dark game color identities (cool
   assert.ok(computeContrastRatio(lolLightAccent.accent, BUILTIN_GAMES.lol.theme.light.canvas) >= 4.0);
   assert.ok(computeContrastRatio(dlLightAccent.accent, BUILTIN_GAMES.deadlock.theme.light.canvas) >= 4.0);
 });
+
+test('parseLolPlayerQuery & buildOpggProfileUrl handle custom tags like frostty#last and pasted OP.GG URLs', () => {
+  // Custom Riot tag "#last" must NOT be mistaken for a server region
+  const customTag = parseLolPlayerQuery('frostty#last');
+  assert.deepEqual(customTag, {
+    gameName: 'frostty',
+    tagLine: 'last',
+    hasExplicitTag: true,
+    regionHint: undefined,
+  });
+
+  // Explicit region dropdown overrides cleanly
+  const withExplicitRegion = parseLolPlayerQuery('frostty#last', 'BR1');
+  assert.equal(withExplicitRegion?.regionHint, 'br');
+
+  // Regional default tag "#KR1" still yields a helpful region hint
+  const regionalTag = parseLolPlayerQuery('Hide on bush#KR1');
+  assert.deepEqual(regionalTag, {
+    gameName: 'Hide on bush',
+    tagLine: 'KR1',
+    hasExplicitTag: true,
+    regionHint: 'kr',
+  });
+
+  // Pasted OP.GG URL extracts exact region, name, and tag
+  const fromUrl = parseLolPlayerQuery('https://op.gg/lol/summoners/br/frostty-last');
+  assert.deepEqual(fromUrl, {
+    gameName: 'frostty',
+    tagLine: 'last',
+    hasExplicitTag: true,
+    regionHint: 'br',
+  });
+
+  // Exact OP.GG profile URL builder & region normalizers
+  assert.equal(
+    buildOpggProfileUrl('BR1', 'frostty', 'last'),
+    'https://op.gg/lol/summoners/br/frostty-last'
+  );
+  assert.equal(normalizeLolRegionToOpgg('last'), undefined);
+  assert.equal(normalizeLolRegionToOpgg('BR1'), 'br');
+  assert.equal(opggRegionToRiotCode('br'), 'BR1');
+  assert.equal(translateLolTierToPtBr('platinum', '4'), 'Platina IV');
+  assert.equal(translateLolTierToPtBr('CHALLENGER', '1'), 'Desafiante');
+});
+
+test('parseOpggSummonerHtml extracts authentic rank, LP, W/L, top champions, and recent matches', () => {
+  const sampleHtml = `
+    <html>
+      <head>
+        <meta name="description" content="frostty#last / Platinum 4 93 LP / 264Win 269Lose Win rate 50% / Draven - 89Win 74Lose Win rate 55%, Irelia - 38Win 30Lose Win rate 56%, Caitlyn - 28Win 15Lose Win rate 65%" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@graph": [
+              {
+                "@type": "Person",
+                "name": "frostty#last",
+                "image": "https://opgg-static.akamaized.net/meta/images/profile_icons/profileIcon4076.jpg",
+                "identifier": [
+                  { "@type": "PropertyValue", "name": "region", "value": "br" },
+                  { "@type": "PropertyValue", "name": "tagline", "value": "last" }
+                ]
+              },
+              {
+                "@type": "Dataset",
+                "description": "frostty#last current SOLORANKED rank is platinum 4 Division 4 93 LP with 264 wins, 269 losses, and a 50% win rate.",
+                "dateModified": "2026-12-13T10:00:00Z"
+              },
+              {
+                "@type": "ItemList",
+                "itemListElement": [
+                  {
+                    "@type": "ListItem",
+                    "position": 1,
+                    "item": {
+                      "@type": "PlayAction",
+                      "startTime": "2026-12-13T08:15:00Z",
+                      "additionalProperty": [
+                        { "name": "matchId", "value": "BR1_3011223344" },
+                        { "name": "queueType", "value": "SOLORANKED" },
+                        { "name": "champion", "value": "Draven" },
+                        { "name": "result", "value": "WIN" },
+                        { "name": "kills", "value": 12 },
+                        { "name": "deaths", "value": 4 },
+                        { "name": "assists", "value": 8 },
+                        { "name": "cs", "value": 241 },
+                        { "name": "opScore", "value": 8.7 }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        </script>
+      </head>
+    </html>
+  `;
+
+  const parsed = parseOpggSummonerHtml(sampleHtml, 'br', 'frostty', 'last');
+  assert.ok(parsed);
+  assert.equal(parsed.riotId, 'frostty#last');
+  assert.equal(parsed.riotRegion, 'BR1');
+  assert.equal(parsed.profileUrl, 'https://op.gg/lol/summoners/br/frostty-last');
+  assert.equal(parsed.rankLabel, 'Platina IV');
+  assert.equal(parsed.lp, 93);
+  assert.equal(parsed.wins, 264);
+  assert.equal(parsed.losses, 269);
+  assert.equal(parsed.winRate, 50);
+  assert.equal(parsed.topChampions.length, 3);
+  assert.equal(parsed.topChampions[0].name, 'Draven');
+  assert.equal(parsed.topChampions[0].wins, 89);
+  assert.equal(parsed.recentMatches.length, 1);
+  assert.equal(parsed.recentMatches[0].champion, 'Draven');
+  assert.equal(parsed.recentMatches[0].result, 'win');
+  assert.equal(parsed.recentMatches[0].kills, 12);
+  assert.equal(parsed.recentMatches[0].cs, 241);
+});
+
+test('normalizeDeadlockAccountId and selectBestSteamSearchHit prevent mismatched player bindings', () => {
+  // Steam3 plain & prefixed
+  assert.equal(normalizeDeadlockAccountId('123456789'), '123456789');
+  assert.equal(normalizeDeadlockAccountId('steam:98765432'), '98765432');
+  // 17-digit Steam64 -> exact Steam3 conversion (76561197960265728 base)
+  assert.equal(normalizeDeadlockAccountId('76561198083722517'), '123456789');
+  // Non-numeric nickname returns null so caller searches safely
+  assert.equal(normalizeDeadlockAccountId('frostty'), null);
+  assert.equal(normalizeDeadlockAccountId(''), null);
+
+  const hits = [
+    { id: '111111', displayName: 'RandomPro' },
+    { id: '222222', displayName: 'FrosttyBR' },
+    { id: '333333', displayName: 'Frostty' },
+  ];
+  // Exact ID match wins
+  assert.equal(selectBestSteamSearchHit(hits, '222222')?.id, '222222');
+  // Exact case-insensitive display name wins over prefix
+  assert.equal(selectBestSteamSearchHit(hits, 'frostty')?.id, '333333');
+  // Prefix match works when no exact match exists
+  assert.equal(selectBestSteamSearchHit(hits, 'frosttyb')?.id, '222222');
+  // Unrelated query returns null instead of randomly binding hits[0]
+  assert.equal(selectBestSteamSearchHit(hits, 'completely-different-user'), null);
+});
+
+test('strict real-player mode never leaks hardcoded game.matches or unrelated liveCatalog matches', () => {
+  const games = Object.values(BUILTIN_GAMES);
+  const sampleAccount = createSampleMultiProfile().linkedAccounts[0];
+
+  // buildLocalPlayerProfile must NEVER populate matches from hardcoded game.matches
+  const localBuilt = buildLocalPlayerProfile(
+    sampleAccount,
+    BUILTIN_GAMES.lol,
+    null,
+    BUILTIN_GAMES.lol.apiProviders[0]
+  );
+  assert.deepEqual(localBuilt.matches, []);
+
+  // Passing livePlayerProfiles = {} (empty live map) must return empty matches rather than game.matches
+  const strictEmpty = buildAccountScopedMatches(
+    games,
+    [sampleAccount],
+    undefined,
+    'main-profile',
+    {}
+  );
+  assert.deepEqual(strictEmpty.lol, []);
+
+  // Passing a live PlayerProfileData with real matches returns ONLY that player's fetched matches
+  const realMatch = {
+    ...BUILTIN_GAMES.lol.matches[0],
+    id: 'BR1_REAL_FROSTTY_1',
+    playerCharacter: 'Draven',
+    isLiveApiMatch: true,
+  };
+  const strictPopulated = buildAccountScopedMatches(
+    games,
+    [sampleAccount],
+    undefined,
+    'main-profile',
+    {
+      [sampleAccount.id]: {
+        ...localBuilt,
+        matches: [realMatch],
+      },
+    }
+  );
+  assert.equal(strictPopulated.lol?.length, 1);
+  assert.equal(strictPopulated.lol?.[0].id, 'BR1_REAL_FROSTTY_1');
+  assert.equal(strictPopulated.lol?.[0].playerCharacter, 'Draven');
+});
+
+
 
 

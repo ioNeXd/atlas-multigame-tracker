@@ -94,7 +94,7 @@ export function MatchHistoryView({
   const catalogItemMap = useMemo(() => buildCatalogItemMap(catalogItems), [catalogItems]);
 
   const allMatches = useMemo(() => {
-    if (overrideMatches && overrideMatches.length > 0) {
+    if (overrideMatches !== undefined) {
       return overrideMatches;
     }
     const merged: MatchRecord[] = [];

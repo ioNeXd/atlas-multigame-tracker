@@ -4,6 +4,7 @@ export const ALLOWED_EXTERNAL_HOSTS = new Set([
   'store.steampowered.com',
   'api.steampowered.com',
   'api.deadlock-api.com',
+  'op.gg',
 ]);
 
 /**

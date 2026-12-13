@@ -1098,12 +1098,16 @@ async function fetchBackendJson<T>(apiPath: string): Promise<T | null> {
     const res = await fetch(resolveApiEndpointUrl(apiPath, API_BASE_URL), {
       headers: { Accept: 'application/json' },
     });
-    if (res.ok && isJsonContentType(res.headers.get('content-type'))) {
+    const isJson = isJsonContentType(res.headers.get('content-type'));
+    if (isJson) {
       backendState = 'available';
-      return (await res.json()) as T;
+      if (res.ok) {
+        return (await res.json()) as T;
+      }
+      return null;
     }
-    // Static hosts return 404 or HTML fallback pages for /api/* routes
-    if (res.status === 404 || res.status === 405 || !isJsonContentType(res.headers.get('content-type'))) {
+    // Static hosts (e.g. GitHub Pages) return HTML 404/405 fallback pages for /api/* routes
+    if (res.status === 404 || res.status === 405 || !isJson) {
       backendState = 'unavailable';
     }
   } catch {
@@ -1261,13 +1265,19 @@ export async function fetchLiveHeroDetail(
 
 export async function searchGamePlayers(
   gameId: string,
-  query: string
+  query: string,
+  region?: string
 ): Promise<PlayerSearchHit[]> {
   const clean = query.trim();
   if (clean.length < 2) return [];
 
+  const qs = new URLSearchParams({ q: clean });
+  if (region && region.toLowerCase() !== 'auto') {
+    qs.set('region', region);
+  }
+
   const backendData = await fetchBackendJson<{ results?: PlayerSearchHit[] }>(
-    `/api/games/${encodeURIComponent(gameId)}/player-search?q=${encodeURIComponent(clean)}`
+    `/api/games/${encodeURIComponent(gameId)}/player-search?${qs.toString()}`
   );
   if (backendData) {
     return backendData.results ?? [];
@@ -1276,7 +1286,7 @@ export async function searchGamePlayers(
   try {
     const engine = await loadStaticEngine();
     if (gameId === 'lol') {
-      return await engine.searchLolPlayers(clean);
+      return await engine.searchLolPlayers(clean, region);
     }
     if (gameId === 'deadlock') {
       return await engine.searchDeadlockPlayers(clean);
@@ -1290,11 +1300,13 @@ export async function searchGamePlayers(
 export async function fetchGamePlayerProfile(
   gameId: string,
   playerId: string,
-  meta?: { name?: string; avatar?: string }
+  meta?: { name?: string; avatar?: string; region?: string; forceRefresh?: boolean }
 ): Promise<PlayerProfileData | null> {
   const qs = new URLSearchParams();
   if (meta?.name) qs.set('name', meta.name);
   if (meta?.avatar) qs.set('avatar', meta.avatar);
+  if (meta?.region && meta.region.toLowerCase() !== 'auto') qs.set('region', meta.region);
+  if (meta?.forceRefresh) qs.set('refresh', '1');
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
 
   const backendData = await fetchBackendJson<PlayerProfileData>(
@@ -1304,10 +1316,19 @@ export async function fetchGamePlayerProfile(
     return backendData;
   }
 
+  // If the live Express backend is available and returned a real JSON 404/error,
+  // respect that result instead of falling back to static browser-only mode.
+  if (backendState === 'available') {
+    return null;
+  }
+
   try {
     const engine = await loadStaticEngine();
     if (gameId === 'lol') {
-      return await engine.getLolPlayerProfile(playerId);
+      return await engine.getLolPlayerProfile(playerId, {
+        region: meta?.region,
+        forceRefresh: meta?.forceRefresh,
+      });
     }
     if (gameId === 'deadlock') {
       return await engine.getDeadlockPlayerProfile(playerId, meta);

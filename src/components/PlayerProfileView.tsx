@@ -14,19 +14,24 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  AlertCircle,
   ArrowLeft,
   Clock,
   ExternalLink,
   Loader2,
   Plus,
+  RefreshCw,
   Search,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import {
-  buildLocalPlayerProfile,
+  buildOpggProfileUrl,
   formatPlaytimeHours,
+  normalizeDeadlockAccountId,
+  parseLolPlayerQuery,
+  selectBestSteamSearchHit,
   steamAccountIdToProfileUrl,
 } from '../lib/analytics';
 import {
@@ -50,9 +55,20 @@ interface PlayerProfileViewProps {
   liveCatalog: LiveGameCatalog | null;
   activeProvider: ApiProviderConfig;
   linkedAccounts: LinkedAccount[];
+  livePlayerProfiles?: Record<string, PlayerProfileData>;
+  syncingAccountIds?: Record<string, boolean>;
+  accountSyncErrors?: Record<string, string>;
+  onRefreshAccountLive?: (account: LinkedAccount, forceRefresh?: boolean) => Promise<unknown>;
+  onCacheLiveProfile?: (account: LinkedAccount, profile: PlayerProfileData) => void;
   themeMode: 'dark' | 'light';
   ddragonVersion?: string;
-  externalInspectTarget?: { id: string; name: string; ts: number } | null;
+  externalInspectTarget?: {
+    id: string;
+    name: string;
+    region?: string;
+    avatarUrl?: string;
+    ts: number;
+  } | null;
   onOpenAccountModal: () => void;
   onAddAccount: (account: LinkedAccount) => void;
   onInspectHeroByName: (heroName: string) => void;
@@ -72,6 +88,11 @@ export function PlayerProfileView({
   liveCatalog,
   activeProvider,
   linkedAccounts,
+  livePlayerProfiles,
+  syncingAccountIds,
+  accountSyncErrors,
+  onRefreshAccountLive,
+  onCacheLiveProfile,
   themeMode,
   ddragonVersion,
   externalInspectTarget,
@@ -83,122 +104,124 @@ export function PlayerProfileView({
     linkedAccounts[0]?.id ?? null
   );
   const [searchQuery, setSearchQuery] = useState('');
+  const [lolRegion, setLolRegion] = useState<string>('');
   const [searchHits, setSearchHits] = useState<PlayerSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [loadingProfile, setLoadingProfile] = useState(false);
+  const [refreshingInspected, setRefreshingInspected] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [inspectedProfile, setInspectedProfile] = useState<PlayerProfileData | null>(null);
   const [chartMetric, setChartMetric] = useState<PlayerChartMetric>('all');
   const [heroFilter, setHeroFilter] = useState<string>('all');
   const [avatarFailed, setAvatarFailed] = useState(false);
-  const [linkedSteamMeta, setLinkedSteamMeta] = useState<{
-    avatarUrl?: string;
-    steamProfileUrl?: string;
-  } | null>(null);
+  const requestSeqRef = useRef(0);
+  const searchSeqRef = useRef(0);
 
-  // Reset inspected player when switching games
+  // Reset inspected player ONLY when switching games
   useEffect(() => {
+    requestSeqRef.current += 1;
     setInspectedProfile(null);
     setSearchQuery('');
+    setLolRegion('');
     setSearchHits([]);
     setSearchOpen(false);
     setSearchError(null);
+    setLoadingProfile(false);
+    setRefreshingInspected(false);
     setSelectedAccountId(linkedAccounts[0]?.id ?? null);
     setHeroFilter('all');
     setAvatarFailed(false);
-    setLinkedSteamMeta(null);
-  }, [game.id, linkedAccounts]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [game.id]);
+
+  // Keep selectedAccountId valid if linkedAccounts change without wiping an inspected player
+  useEffect(() => {
+    setSelectedAccountId((prev) =>
+      prev && linkedAccounts.some((a) => a.id === prev) ? prev : (linkedAccounts[0]?.id ?? null)
+    );
+  }, [linkedAccounts]);
 
   // Debounced live player search inside this game's tab
   useEffect(() => {
     const q = searchQuery.trim();
+    const mySearchSeq = ++searchSeqRef.current;
     if (q.length < 2) {
       setSearchHits([]);
+      setSearchOpen(false);
       setSearching(false);
       return;
     }
 
     let cancelled = false;
-    setSearching(true);
     const timer = window.setTimeout(() => {
-      searchGamePlayers(game.id, q)
+      if (cancelled || mySearchSeq !== searchSeqRef.current) return;
+      setSearching(true);
+      searchGamePlayers(game.id, q, game.id === 'lol' ? lolRegion || undefined : undefined)
         .then((hits) => {
-          if (!cancelled) {
+          if (!cancelled && mySearchSeq === searchSeqRef.current) {
             setSearchHits(hits);
-            setSearchOpen(true);
+            setSearchOpen(hits.length > 0);
           }
         })
         .finally(() => {
-          if (!cancelled) setSearching(false);
+          if (!cancelled && mySearchSeq === searchSeqRef.current) {
+            setSearching(false);
+          }
         });
-    }, 280);
+    }, 300);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      setSearching(false);
     };
-  }, [game.id, searchQuery]);
+  }, [game.id, searchQuery, lolRegion]);
 
   const activeLinkedAccount = useMemo(
     () => linkedAccounts.find((a) => a.id === selectedAccountId) ?? linkedAccounts[0] ?? null,
     [linkedAccounts, selectedAccountId]
   );
 
-  // Automatically enrich linked Deadlock account with real Steam avatar + Steam64 profile URL
-  useEffect(() => {
-    if (game.id !== 'deadlock' || !activeLinkedAccount || inspectedProfile) {
-      setLinkedSteamMeta(null);
-      return;
-    }
-    const cleanId = activeLinkedAccount.identifier.replace(/^steam:/i, '').trim();
-    if (cleanId.length < 2) return;
+  // Resolve real live-fetched profile for the active linked account (NEVER hardcoded file matches!)
+  const liveLinkedProfile = useMemo(() => {
+    if (!activeLinkedAccount || !livePlayerProfiles) return null;
+    return (
+      livePlayerProfiles[activeLinkedAccount.id] ??
+      livePlayerProfiles[`${game.id}:${activeLinkedAccount.identifier.toLowerCase()}`] ??
+      null
+    );
+  }, [activeLinkedAccount, livePlayerProfiles, game.id]);
 
-    let cancelled = false;
-    searchGamePlayers('deadlock', cleanId)
-      .then((hits) => {
-        if (cancelled || hits.length === 0) return;
-        const exact =
-          hits.find(
-            (h) =>
-              h.id === cleanId ||
-              h.displayName.toLowerCase() === cleanId.toLowerCase()
-          ) ?? hits[0];
-        if (!exact) return;
-        setLinkedSteamMeta({
-          avatarUrl: exact.avatarUrl,
-          steamProfileUrl: steamAccountIdToProfileUrl(exact.id) ?? undefined,
-        });
-      })
-      .catch(() => {
-        // Keep graceful local fallback when offline
-      });
+  const activeAccountSyncError = activeLinkedAccount
+    ? accountSyncErrors?.[activeLinkedAccount.id] ?? null
+    : null;
 
-    return () => {
-      cancelled = true;
-    };
-  }, [game.id, activeLinkedAccount, inspectedProfile]);
+  const isSyncingLinkedAccount = Boolean(
+    !inspectedProfile &&
+      activeLinkedAccount &&
+      (syncingAccountIds?.[activeLinkedAccount.id] ||
+        (!liveLinkedProfile && !activeAccountSyncError))
+  );
 
-  const localProfile = useMemo(() => {
-    if (!activeLinkedAccount) return null;
-    const base = buildLocalPlayerProfile(activeLinkedAccount, game, liveCatalog, activeProvider);
-    if (game.id === 'deadlock' && linkedSteamMeta) {
-      return {
-        ...base,
-        avatarUrl: linkedSteamMeta.avatarUrl || base.avatarUrl,
-        steamProfileUrl: linkedSteamMeta.steamProfileUrl || base.steamProfileUrl,
-      };
-    }
-    return base;
-  }, [activeLinkedAccount, game, liveCatalog, activeProvider, linkedSteamMeta]);
-
-  const displayedProfile: PlayerProfileData | null = inspectedProfile ?? localProfile;
+  const displayedProfile: PlayerProfileData | null = inspectedProfile ?? liveLinkedProfile;
   const resolvedSteamUrl =
     game.id === 'deadlock' && displayedProfile
       ? displayedProfile.steamProfileUrl ||
         steamAccountIdToProfileUrl(displayedProfile.identifier) ||
         undefined
       : undefined;
+  const resolvedOpggUrl = useMemo(() => {
+    if (game.id !== 'lol' || !displayedProfile) return undefined;
+    if (displayedProfile.profileUrl) return displayedProfile.profileUrl;
+    const parsed = parseLolPlayerQuery(displayedProfile.displayName, displayedProfile.region);
+    if (!parsed || !parsed.gameName) return undefined;
+    return buildOpggProfileUrl(
+      displayedProfile.region || parsed.regionHint || 'BR1',
+      parsed.gameName,
+      parsed.tagLine || 'BR1'
+    );
+  }, [game.id, displayedProfile]);
 
   useEffect(() => {
     setAvatarFailed(false);
@@ -207,29 +230,72 @@ export function PlayerProfileView({
   const leftPaneRef = useRef<HTMLElement>(null);
   const rightPaneRef = useRef<HTMLDivElement>(null);
 
-  const handleLoadPlayer = async (hit: PlayerSearchHit) => {
+  const handleLoadPlayer = async (hit: PlayerSearchHit, forceRefresh = false) => {
+    const seq = ++requestSeqRef.current;
+    searchSeqRef.current += 1;
     setSearchOpen(false);
+    setSearchHits([]);
+    setSearching(false);
     setSearchError(null);
-    setLoadingProfile(true);
+    if (forceRefresh && inspectedProfile) {
+      setRefreshingInspected(true);
+    } else {
+      setLoadingProfile(true);
+    }
     try {
+      const targetRegion =
+        hit.region || (game.id === 'lol' ? lolRegion || undefined : undefined);
       const data = await fetchGamePlayerProfile(game.id, hit.id, {
         name: hit.displayName,
         avatar: hit.avatarUrl,
+        region: targetRegion,
+        forceRefresh,
       });
+      // Ignore stale responses if the user started a newer search or changed game
+      if (seq !== requestSeqRef.current) return;
       if (data) {
         setInspectedProfile(data);
-        leftPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-        rightPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+        if (!forceRefresh) {
+          leftPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+          rightPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+        }
       } else {
-        setSearchError(`Não foi possível carregar o perfil de "${hit.displayName}" na API.`);
+        setSearchError(
+          game.id === 'lol'
+            ? `Conta "${hit.displayName}" não encontrada no OP.GG${targetRegion ? ` (${targetRegion})` : ''}. Verifique o Nome#Tag ou troque a região ao lado.`
+            : `Não foi possível carregar o perfil de "${hit.displayName}" na API.`
+        );
       }
     } finally {
-      setLoadingProfile(false);
+      if (seq === requestSeqRef.current) {
+        setLoadingProfile(false);
+        setRefreshingInspected(false);
+      }
+    }
+  };
+
+  const handleRefreshDisplayedPlayer = () => {
+    if (inspectedProfile) {
+      void handleLoadPlayer(
+        {
+          id: inspectedProfile.identifier,
+          displayName: inspectedProfile.displayName,
+          subtitle: inspectedProfile.sourceLabel,
+          region: inspectedProfile.region,
+          avatarUrl: inspectedProfile.avatarUrl,
+        },
+        true
+      );
+      return;
+    }
+    if (activeLinkedAccount && onRefreshAccountLive) {
+      void onRefreshAccountLive(activeLinkedAccount, true);
     }
   };
 
   const handleInspectParticipantPlayer = async (participant: MatchParticipant) => {
-    if (participant.isCurrentUser && inspectedProfile && localProfile) {
+    if (participant.isCurrentUser && inspectedProfile && liveLinkedProfile) {
+      requestSeqRef.current += 1;
       setInspectedProfile(null);
       leftPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
       rightPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
@@ -238,30 +304,29 @@ export function PlayerProfileView({
 
     const rawTag = (participant.tagOrId || '').trim();
     if (game.id === 'deadlock') {
-      const numericMatch = rawTag.match(/\d{4,12}/);
-      if (numericMatch) {
+      const normalized = normalizeDeadlockAccountId(rawTag);
+      if (normalized) {
         await handleLoadPlayer({
-          id: numericMatch[0],
+          id: normalized,
           displayName: participant.playerName,
-          subtitle: `Steam #${numericMatch[0]}`,
+          subtitle: `Steam #${normalized}`,
         });
         return;
       }
       setLoadingProfile(true);
       try {
         const hits = await searchGamePlayers('deadlock', participant.playerName);
-        if (hits.length > 0) {
-          await handleLoadPlayer(hits[0]);
+        const best = selectBestSteamSearchHit(hits, participant.playerName);
+        if (best) {
+          await handleLoadPlayer(best);
           return;
         }
       } finally {
         setLoadingProfile(false);
       }
-      await handleLoadPlayer({
-        id: rawTag || participant.playerName,
-        displayName: participant.playerName,
-        subtitle: rawTag || participant.playerName,
-      });
+      setSearchError(
+        `Não foi possível localizar o Steam ID exato de "${participant.playerName}" na Deadlock API.`
+      );
       return;
     }
 
@@ -269,21 +334,27 @@ export function PlayerProfileView({
       ? rawTag
       : participant.playerName.includes('#')
         ? participant.playerName
-        : `${participant.playerName}#BR1`;
+        : `${participant.playerName}#${displayedProfile?.region || 'BR1'}`;
     await handleLoadPlayer({
       id: riotId,
       displayName: riotId,
       subtitle: 'Riot ID',
+      region: displayedProfile?.region,
     });
   };
 
-  // Auto-load player when clicked from Deadlock Global Leaderboard
+  // Auto-load player when clicked from Hub search or Global Leaderboard
   useEffect(() => {
     if (!externalInspectTarget) return;
     void handleLoadPlayer({
       id: externalInspectTarget.id,
       displayName: externalInspectTarget.name,
-      subtitle: `Steam #${externalInspectTarget.id}`,
+      subtitle:
+        game.id === 'lol'
+          ? `Riot ID · ${externalInspectTarget.region || 'OP.GG'}`
+          : `Steam #${externalInspectTarget.id}`,
+      region: externalInspectTarget.region,
+      avatarUrl: externalInspectTarget.avatarUrl,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalInspectTarget?.id, externalInspectTarget?.ts]);
@@ -293,25 +364,79 @@ export function PlayerProfileView({
     const q = searchQuery.trim();
     if (q.length < 2) return;
 
+    // Fast path for League of Legends: direct Riot ID (Nome#Tag) or OP.GG URL -> single request!
+    if (game.id === 'lol') {
+      const parsed = parseLolPlayerQuery(q, lolRegion || undefined);
+      if (parsed && (parsed.hasExplicitTag || parsed.regionHint)) {
+        const canonical = `${parsed.gameName}#${parsed.tagLine}`.toLowerCase();
+        const existingHit = searchHits.find(
+          (h) =>
+            h.displayName.toLowerCase() === canonical ||
+            h.id.toLowerCase() === canonical
+        );
+        if (existingHit) {
+          await handleLoadPlayer(existingHit);
+          return;
+        }
+        await handleLoadPlayer({
+          id: `${parsed.gameName}#${parsed.tagLine}`,
+          displayName: `${parsed.gameName}#${parsed.tagLine}`,
+          subtitle: 'Riot ID · OP.GG',
+          region: lolRegion || parsed.regionHint?.toUpperCase(),
+        });
+        return;
+      }
+    }
+
+    // Fast path for Deadlock: direct Steam3 or Steam64 ID -> single request!
+    if (game.id === 'deadlock') {
+      const normalizedSteam = normalizeDeadlockAccountId(q);
+      if (normalizedSteam) {
+        await handleLoadPlayer({
+          id: normalizedSteam,
+          displayName: `Steam #${normalizedSteam}`,
+          subtitle: `Account ID ${normalizedSteam}`,
+        });
+        return;
+      }
+    }
+
     if (searchHits.length > 0) {
-      await handleLoadPlayer(searchHits[0]);
+      const bestExisting =
+        game.id === 'deadlock'
+          ? selectBestSteamSearchHit(searchHits, q) ?? searchHits[0]
+          : searchHits[0];
+      await handleLoadPlayer(bestExisting);
       return;
     }
 
     setSearching(true);
     setSearchError(null);
     try {
-      const hits = await searchGamePlayers(game.id, q);
+      const hits = await searchGamePlayers(
+        game.id,
+        q,
+        game.id === 'lol' ? lolRegion || undefined : undefined
+      );
       if (hits.length > 0) {
-        await handleLoadPlayer(hits[0]);
-      } else if (game.id === 'deadlock' && /^\d{4,12}$/.test(q)) {
-        await handleLoadPlayer({ id: q, displayName: `Steam #${q}`, subtitle: `Account ID ${q}` });
+        const bestHit =
+          game.id === 'deadlock' ? selectBestSteamSearchHit(hits, q) ?? hits[0] : hits[0];
+        await handleLoadPlayer(bestHit);
       } else if (game.id === 'lol') {
-        await handleLoadPlayer({
-          id: q.includes('#') ? q : `${q}#BR1`,
-          displayName: q.includes('#') ? q : `${q}#BR1`,
-          subtitle: 'Riot ID',
-        });
+        const parsed = parseLolPlayerQuery(q, lolRegion || undefined);
+        if (parsed && parsed.gameName.length >= 2) {
+          const fallbackTag = parsed.hasExplicitTag ? parsed.tagLine : lolRegion || 'BR1';
+          await handleLoadPlayer({
+            id: `${parsed.gameName}#${fallbackTag}`,
+            displayName: `${parsed.gameName}#${fallbackTag}`,
+            subtitle: 'Riot ID · OP.GG',
+            region: lolRegion || parsed.regionHint?.toUpperCase(),
+          });
+        } else {
+          setSearchError(
+            `Nenhuma conta encontrada para "${q}". Informe Nome#Tag (ex: frostty#last) ou cole a URL do OP.GG.`
+          );
+        }
       } else {
         setSearchError(
           `Nenhum jogador encontrado para "${q}". Tente outro nome ou ID Steam.`
@@ -338,12 +463,15 @@ export function PlayerProfileView({
       lpOrRating: inspectedProfile.lpOrRating,
       winRate: inspectedProfile.winRate,
       avgKda: inspectedProfile.avgKda,
-      recentMatchesCount: Math.min(200, Math.max(10, inspectedProfile.totalMatches)),
+      recentMatchesCount: inspectedProfile.totalMatches,
       hoursPlayed30d: Number((inspectedProfile.totalPlaytimeSeconds / 3600).toFixed(1)),
       addedAt: new Date().toISOString(),
     };
+    // Cache the live fetched profile FIRST so switching from inspected -> linked is instant with zero flicker
+    onCacheLiveProfile?.(newAcc, inspectedProfile);
     onAddAccount(newAcc);
     setSelectedAccountId(newAcc.id);
+    requestSeqRef.current += 1;
     setInspectedProfile(null);
   };
 
@@ -442,8 +570,27 @@ export function PlayerProfileView({
   const searchInputBlock = (
     <form
       onSubmit={handleSearchSubmit}
-      className="relative flex items-center gap-2 w-full sm:w-auto sm:min-w-[300px] lg:min-w-[340px]"
+      className="relative flex items-center gap-2 w-full sm:w-auto sm:min-w-[320px] lg:min-w-[380px]"
     >
+      {game.id === 'lol' && (
+        <select
+          aria-label="Região do servidor de League of Legends"
+          value={lolRegion}
+          onChange={(e) => setLolRegion(e.target.value)}
+          className="surface-alt h-9 px-2 rounded-lg border text-xs font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[var(--game-accent)] shrink-0"
+        >
+          <option value="">Auto</option>
+          <option value="BR1">BR</option>
+          <option value="NA1">NA</option>
+          <option value="EUW1">EUW</option>
+          <option value="KR">KR</option>
+          <option value="LA2">LAS</option>
+          <option value="LA1">LAN</option>
+          <option value="EUN1">EUNE</option>
+          <option value="OC1">OCE</option>
+          <option value="JP1">JP</option>
+        </select>
+      )}
       <div className="relative flex-1">
         <Search className="h-3.5 w-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
         <input
@@ -459,7 +606,7 @@ export function PlayerProfileView({
           placeholder={
             game.id === 'deadlock'
               ? 'Buscar Steam ID ou nick...'
-              : 'Buscar Riot ID (ex: Faker#KR1)'
+              : 'Riot ID (ex: frostty#last)'
           }
           aria-label={`Pesquisar outro jogador de ${game.name}`}
           className="surface-alt w-full h-9 pl-8 pr-8 rounded-lg border text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[var(--game-accent)]"
@@ -529,14 +676,14 @@ export function PlayerProfileView({
       </div>
       <button
         type="submit"
-        disabled={searching || loadingProfile || searchQuery.trim().length < 2}
+        disabled={loadingProfile || searchQuery.trim().length < 2}
         className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-opacity disabled:opacity-50"
         style={{
           backgroundColor: 'var(--game-accent)',
           color: 'var(--game-accent-fg)',
         }}
       >
-        {searching || loadingProfile ? (
+        {loadingProfile ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin" />
         ) : (
           <Search className="h-3.5 w-3.5" />
@@ -556,8 +703,71 @@ export function PlayerProfileView({
         </div>
       )}
 
+      {/* Loading Indicator for Linked Account Initial Sync (Never shows fake local file data!) */}
+      {!loadingProfile && !displayedProfile && activeLinkedAccount && isSyncingLinkedAccount && (
+        <section className="surface-card rounded-xl border p-8 sm:p-10 text-center space-y-5">
+          <div className="flex flex-col items-center gap-3">
+            <Loader2 className="h-6 w-6 animate-spin" style={{ color: 'var(--game-accent)' }} />
+            <div className="space-y-1">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Sincronizando dados reais de {activeLinkedAccount.identifier}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Buscando patente atual, histórico de partidas e dano diretamente na API de {game.name}...
+              </p>
+            </div>
+          </div>
+          <div className="flex justify-center">{searchInputBlock}</div>
+        </section>
+      )}
+
+      {/* Honest Error State if Linked Account Could Not Be Found in Live API */}
+      {!loadingProfile && !displayedProfile && activeLinkedAccount && !isSyncingLinkedAccount && (
+        <section className="surface-card rounded-xl border p-8 sm:p-10 text-center space-y-5">
+          <div className="max-w-lg mx-auto space-y-2">
+            <div className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-rose-500/10 text-rose-500 mx-auto">
+              <AlertCircle className="h-5 w-5" />
+            </div>
+            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+              Não foi possível carregar {activeLinkedAccount.identifier}
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+              {activeAccountSyncError ||
+                `Nenhum dado público encontrado para ${activeLinkedAccount.identifier} na API de ${game.name}.`}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {onRefreshAccountLive && (
+              <button
+                type="button"
+                onClick={() => void onRefreshAccountLive(activeLinkedAccount, true)}
+                className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg text-xs font-semibold transition-opacity hover:opacity-90"
+                style={{
+                  backgroundColor: 'var(--game-accent)',
+                  color: 'var(--game-accent-fg)',
+                }}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Tentar novamente</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenAccountModal}
+              className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg border border-[var(--theme-border)] surface-alt text-xs font-semibold text-slate-800 dark:text-slate-100 hover:border-[var(--game-accent)]"
+            >
+              <span>Editar conta vinculada</span>
+            </button>
+          </div>
+          <div className="flex justify-center pt-1">{searchInputBlock}</div>
+          {searchError && (
+            <p className="text-xs text-rose-500 dark:text-rose-400">{searchError}</p>
+          )}
+        </section>
+      )}
+
       {/* STRICT CONDITIONAL VISIBILITY: If user has NO linked account AND didn't search another player */}
-      {!loadingProfile && !displayedProfile && (
+      {!loadingProfile && !displayedProfile && !activeLinkedAccount && (
         <section className="surface-card rounded-xl border p-8 sm:p-10 text-center space-y-5">
           <div className="max-w-lg mx-auto space-y-2">
             <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
@@ -667,6 +877,18 @@ export function PlayerProfileView({
                         <ExternalLink className="h-3 w-3" />
                       </a>
                     )}
+                    {resolvedOpggUrl && (
+                      <a
+                        href={resolvedOpggUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Abrir perfil oficial no OP.GG"
+                        className="surface-alt inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] hover:text-[var(--game-accent)] transition-colors whitespace-nowrap"
+                      >
+                        <span>OP.GG</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
                     {!inspectedProfile && linkedAccounts.length > 1 && (
                       <select
                         aria-label="Trocar conta vinculada"
@@ -703,9 +925,33 @@ export function PlayerProfileView({
                 </div>
               </div>
 
-              {/* Right: Integrated Player Search + Manage Account */}
+              {/* Right: Integrated Player Search + Fast Refresh + Manage Account */}
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
                 {searchInputBlock}
+                <button
+                  type="button"
+                  onClick={handleRefreshDisplayedPlayer}
+                  disabled={
+                    refreshingInspected ||
+                    Boolean(activeLinkedAccount && syncingAccountIds?.[activeLinkedAccount.id])
+                  }
+                  title="Buscar dados atualizados deste jogador direto na API"
+                  className="inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg border border-[var(--theme-border)] surface-alt text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      refreshingInspected ||
+                      Boolean(
+                        !inspectedProfile &&
+                          activeLinkedAccount &&
+                          syncingAccountIds?.[activeLinkedAccount.id]
+                      )
+                        ? 'animate-spin'
+                        : ''
+                    }`}
+                  />
+                  <span>Atualizar</span>
+                </button>
                 {!inspectedProfile && (
                   <button
                     type="button"
@@ -733,7 +979,9 @@ export function PlayerProfileView({
                 </span>
                 <div className="flex items-center gap-2">
                   {!linkedAccounts.some(
-                    (a) => a.identifier.toLowerCase() === inspectedProfile.displayName.toLowerCase()
+                    (a) =>
+                      a.identifier.toLowerCase() === inspectedProfile.displayName.toLowerCase() ||
+                      a.identifier.toLowerCase() === inspectedProfile.identifier.toLowerCase()
                   ) && (
                     <button
                       type="button"
@@ -746,11 +994,14 @@ export function PlayerProfileView({
                   )}
                   <button
                     type="button"
-                    onClick={() => setInspectedProfile(null)}
+                    onClick={() => {
+                      requestSeqRef.current += 1;
+                      setInspectedProfile(null);
+                    }}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--theme-border)] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white font-medium whitespace-nowrap"
                   >
                     <ArrowLeft className="h-3.5 w-3.5" />
-                    <span>{localProfile ? 'Voltar para minha conta' : 'Fechar perfil'}</span>
+                    <span>{activeLinkedAccount ? 'Voltar para minha conta' : 'Fechar perfil'}</span>
                   </button>
                 </div>
               </div>
@@ -1418,23 +1669,14 @@ export function PlayerProfileView({
                 displayedProfile.matches.length === 0 ? (
                   <div className="surface-card rounded-xl border p-6 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                     <p className="font-semibold text-slate-900 dark:text-white mb-1">
-                      Histórico individual bloqueado pela Riot sem API Key privada
+                      Nenhuma partida recente pública encontrada
                     </p>
                     <p>{displayedProfile.noPublicMatchHistoryNote}</p>
                   </div>
                 ) : (
                   <MatchHistoryView
                     game={game}
-                    liveMatches={
-                      displayedProfile.matches.length > 0
-                        ? displayedProfile.matches
-                        : liveCatalog?.liveMatches
-                    }
-                    overrideMatches={
-                      inspectedProfile && inspectedProfile.matches.length > 0
-                        ? inspectedProfile.matches
-                        : undefined
-                    }
+                    overrideMatches={displayedProfile.matches}
                     catalogItems={liveCatalog?.items}
                     hideAccountHeader
                     activeProvider={activeProvider}

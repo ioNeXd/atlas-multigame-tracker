@@ -866,6 +866,7 @@ export interface PlayerProfileData {
   displayName: string;
   avatarUrl?: string;
   steamProfileUrl?: string;
+  profileUrl?: string;
   region: string;
   datacenter?: string;
   rankLabel: string;

@@ -51,6 +51,7 @@ import type {
   LinkedAccount,
   LiveGameCatalog,
   MatchRecord,
+  PlayerProfileData,
   PlayerProfileGroup,
 } from '../lib/types';
 import { useI18n } from '../i18n/I18nContext';
@@ -63,6 +64,7 @@ interface CentralDashboardProps {
   activeProfile: PlayerProfileGroup | null;
   onSelectProfile: (profileId: string) => void;
   liveCatalogs?: Record<string, LiveGameCatalog>;
+  livePlayerProfiles?: Record<string, PlayerProfileData>;
   themeMode: 'dark' | 'light';
   onSelectGame: (gameId: string) => void;
   onOpenAccountModal: () => void;
@@ -246,6 +248,7 @@ export function CentralDashboard({
   activeProfile,
   onSelectProfile,
   liveCatalogs,
+  livePlayerProfiles,
   themeMode,
   onSelectGame,
   onOpenAccountModal,
@@ -309,8 +312,15 @@ export function CentralDashboard({
   }, [games, liveCatalogs]);
 
   const matchesByGame = useMemo(
-    () => buildAccountScopedMatches(games, accounts, liveCatalogs, activeProfile?.id),
-    [games, accounts, liveCatalogs, activeProfile?.id]
+    () =>
+      buildAccountScopedMatches(
+        games,
+        accounts,
+        liveCatalogs,
+        activeProfile?.id,
+        livePlayerProfiles ?? {}
+      ),
+    [games, accounts, liveCatalogs, activeProfile?.id, livePlayerProfiles]
   );
 
   const gameById = useMemo(() => {
