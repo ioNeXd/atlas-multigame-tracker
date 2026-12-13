@@ -10,10 +10,10 @@ interface DeadlockSvgMapLayerProps {
 }
 
 /**
- * High-fidelity vector Deadlock Midtown ("Cursed Apple") map traced directly from
- * Valve's official Build 6711+ minimap PNGs (surface, mid tunnels & underground rat tunnels)
- * into native inline SVG paths (viewBox 0 0 100 100).
- * Crisp architectural geometry with zero raster blur at 1x-4x zoom and zero glow/fog on tunnels.
+ * Clean, noise-free Deadlock Midtown ("Cursed Apple") vector map (viewBox 0 0 100 100)
+ * reconstructed from Valve's official Build 6711+ minimap PNGs with architectural
+ * orthogonal & 45-degree edge snapping so every building, courtyard, and corridor
+ * stays razor-sharp at 1x-4x zoom with authentic Midtown colors and zero glow/fog.
  */
 export function DeadlockSvgMapLayer({
   activeLayer,
@@ -42,11 +42,11 @@ export function DeadlockSvgMapLayer({
         </pattern>
       </defs>
 
-      {/* Dark Tactical Canvas */}
-      <rect x="0" y="0" width="100" height="100" fill={surfaceMap?.bg ?? '#0B1018'} />
+      {/* Authentic Warm Charcoal Midtown Canvas */}
+      <rect x="0" y="0" width="100" height="100" fill={surfaceMap?.bg ?? '#121519'} />
 
-      {/* 1. Official Valve Midtown Surface Footprint (traced from minimap_midtown_mid.png) */}
-      {surfaceMap ? (
+      {/* 1. Architectural Orthogonal/45-deg Snapped Midtown Streets & Buildings */}
+      {surfaceMap && (
         <g shapeRendering="geometricPrecision">
           {surfaceMap.paths.map((p, idx) => (
             <path
@@ -61,22 +61,13 @@ export function DeadlockSvgMapLayer({
             />
           ))}
         </g>
-      ) : (
-        <image
-          href="/maps/deadlock-surface.svg"
-          x="0"
-          y="0"
-          width="100"
-          height="100"
-          preserveAspectRatio="none"
-        />
       )}
 
       {/* 2. Live Valve Zipline Transit Rails (York Yellow / Broadway Blue / Greenwich Green) */}
       {ziplinePaths.length > 0 && (
         <g
           fill="none"
-          strokeOpacity={activeLayer === 'surface' ? 0.78 : 0.28}
+          strokeOpacity={activeLayer === 'surface' ? 0.82 : 0.28}
           strokeWidth="0.62"
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -88,18 +79,18 @@ export function DeadlockSvgMapLayer({
         </g>
       )}
 
-      {/* 3. Official Mid Tunnels Vector Overlay (traced from minimap_midtown_mid_tunnels.png, solid sky-blue, zero glow/fog) */}
+      {/* 3. Crisp Orthogonal-Snapped Mid Tunnels Overlay (Solid Sky-Blue, Zero Glow/Fog) */}
       {activeLayer === 'mid_tunnels' && (
         <g id="dl-mid-tunnels-vector" pointerEvents="none">
           <rect x="0" y="0" width="100" height="100" fill="#070B12" fillOpacity="0.32" />
-          {midTunnelsMap ? (
+          {midTunnelsMap && (
             <g shapeRendering="geometricPrecision">
               {midTunnelsMap.paths.map((p, idx) => (
                 <path
                   key={`dl-mid-${idx}`}
                   d={p.d}
                   fill={p.fill}
-                  fillOpacity={p.fillOpacity ?? 0.76}
+                  fillOpacity={p.fillOpacity ?? 0.86}
                   fillRule="evenodd"
                   stroke={p.stroke}
                   strokeWidth={p.strokeWidth}
@@ -107,31 +98,22 @@ export function DeadlockSvgMapLayer({
                 />
               ))}
             </g>
-          ) : (
-            <image
-              href="/maps/deadlock-mid-tunnels.svg"
-              x="0"
-              y="0"
-              width="100"
-              height="100"
-              preserveAspectRatio="none"
-            />
           )}
         </g>
       )}
 
-      {/* 4. Official Underground Rat Tunnels Vector Overlay (traced from minimap_midtown_rat_tunnels.png, solid cobalt-blue, zero glow/fog) */}
+      {/* 4. Crisp Orthogonal-Snapped Underground Rat Tunnels Overlay (Solid Cobalt-Blue, Zero Glow/Fog) */}
       {activeLayer === 'underground' && (
         <g id="dl-underground-vector" pointerEvents="none">
           <rect x="0" y="0" width="100" height="100" fill="#070B12" fillOpacity="0.36" />
-          {undergroundMap ? (
+          {undergroundMap && (
             <g shapeRendering="geometricPrecision">
               {undergroundMap.paths.map((p, idx) => (
                 <path
                   key={`dl-und-${idx}`}
                   d={p.d}
                   fill={p.fill}
-                  fillOpacity={p.fillOpacity ?? 0.76}
+                  fillOpacity={p.fillOpacity ?? 0.86}
                   fillRule="evenodd"
                   stroke={p.stroke}
                   strokeWidth={p.strokeWidth}
@@ -139,15 +121,6 @@ export function DeadlockSvgMapLayer({
                 />
               ))}
             </g>
-          ) : (
-            <image
-              href="/maps/deadlock-underground.svg"
-              x="0"
-              y="0"
-              width="100"
-              height="100"
-              preserveAspectRatio="none"
-            />
           )}
         </g>
       )}

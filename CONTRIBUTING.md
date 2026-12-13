@@ -12,9 +12,9 @@ Thank you for your interest in contributing to **Atlas**! This project is open-s
    git clone https://github.com/YOUR-USERNAME/atlas.git
    cd atlas
    ```
-3. **Install dependencies**:
+3. **Install dependencies** (uses the committed `bun.lock`):
    ```bash
-   npm install
+   bun install --frozen-lockfile
    ```
 4. **Create a feature or fix branch** from `main`:
    ```bash
@@ -78,7 +78,7 @@ Before opening a Pull Request, please verify:
 
 - [ ] Unit tests pass:
   ```bash
-  npx tsx --test src/lib/analytics.test.ts
+  npm test
   ```
 - [ ] TypeScript checks pass with zero errors:
   ```bash
@@ -88,6 +88,7 @@ Before opening a Pull Request, please verify:
   ```bash
   npm run build
   ```
+  *(Or run `npm run check` to execute all three checks at once — the same checks run automatically in GitHub Actions CI.)*
 - [ ] New UI text uses `useI18n()` keys and works cleanly in both **Dark** and **Light** themes.
 - [ ] No private API keys, personal accounts, or pre-seeded demo profiles are committed.
 

@@ -5,10 +5,11 @@ interface LolSvgMapLayerProps {
 }
 
 /**
- * High-fidelity vector Summoner's Rift traced directly from Riot Games' official
- * Data Dragon map11.png into native inline SVG paths (viewBox 0 0 100 100).
- * Coordinates align 1:1 with Riot's 14870x14870 coordinate space with zero blur
- * at any zoom level (1x - 4x).
+ * Clean, noise-free Summoner's Rift vector map (viewBox 0 0 100 100) reconstructed
+ * from Riot Games' official Data Dragon map11.png using semantic region separation,
+ * smooth Cubic Bezier curve fitting, and exact geometric fountain circles.
+ * Preserves official Riot colors (#919A6F terrain, #0F7B9B river, #5F808A/#7698A2 bases)
+ * with zero raster blur or jagged quantization noise at any zoom level (1x - 4x).
  */
 export function LolSvgMapLayer({ showGrid = false }: LolSvgMapLayerProps) {
   const tracedMap = useTracedVectorMap('lol-rift');
@@ -27,11 +28,11 @@ export function LolSvgMapLayer({ showGrid = false }: LolSvgMapLayerProps) {
         </pattern>
       </defs>
 
-      {/* Base dark canvas */}
-      <rect x="0" y="0" width="100" height="100" fill={tracedMap?.bg ?? '#090E14'} />
+      {/* Base dark Rift terrain walls */}
+      <rect x="0" y="0" width="100" height="100" fill={tracedMap?.bg ?? '#070B0E'} />
 
-      {/* Native inline traced vector layers from Riot map11.png (0% blur at 4x zoom) */}
-      {tracedMap ? (
+      {/* Smooth Cubic Bezier semantic layers + exact geometric spawn fountains */}
+      {tracedMap && (
         <g shapeRendering="geometricPrecision">
           {tracedMap.paths.map((p, idx) => (
             <path
@@ -45,16 +46,18 @@ export function LolSvgMapLayer({ showGrid = false }: LolSvgMapLayerProps) {
               strokeLinejoin="round"
             />
           ))}
+          {(tracedMap.circles ?? []).map((c, idx) => (
+            <circle
+              key={`lol-c-${idx}`}
+              cx={c.cx}
+              cy={c.cy}
+              r={c.r}
+              fill={c.fill}
+              stroke={c.stroke}
+              strokeWidth={c.strokeWidth}
+            />
+          ))}
         </g>
-      ) : (
-        <image
-          href="/maps/lol-rift.svg"
-          x="0"
-          y="0"
-          width="100"
-          height="100"
-          preserveAspectRatio="none"
-        />
       )}
 
       {/* Optional Crisp Tactical Coordinate Grid */}

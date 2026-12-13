@@ -1023,9 +1023,9 @@ test('buildAccountScopedMatches updates Sequência recente when switching profil
   assert.ok(dlComp.recentForm.length > 0);
 });
 
-test('Atlas exposes semantic version v0.3 and modular i18n registry with 100% EN & PT-BR coverage', () => {
-  assert.equal(ATLAS_VERSION, '0.3');
-  assert.equal(ATLAS_VERSION_LABEL, 'v0.3');
+test('Atlas exposes semantic version v0.5 and modular i18n registry with 100% EN & PT-BR coverage', () => {
+  assert.equal(ATLAS_VERSION, '0.5');
+  assert.equal(ATLAS_VERSION_LABEL, 'v0.5');
 
   const codes = REGISTERED_LOCALES.map((l) => l.code);
   assert.ok(codes.includes('pt-BR'));

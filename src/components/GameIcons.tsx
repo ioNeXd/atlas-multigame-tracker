@@ -25,29 +25,25 @@ export function GameIcon({
         aria-hidden="true"
       >
         <defs>
-          <linearGradient id="lol-crest-bg" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#0E2A3A" />
-            <stop offset="100%" stopColor="#07131E" />
-          </linearGradient>
-          <linearGradient id="lol-crest-gold" x1="6" y1="4" x2="26" y2="28" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#F5D98C" />
-            <stop offset="52%" stopColor="#C89B3C" />
-            <stop offset="100%" stopColor="#7A5A1A" />
+          <linearGradient id="lol-official-gold" x1="6" y1="2" x2="26" y2="30" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#DFC281" />
+            <stop offset="50%" stopColor="#C8AA6E" />
+            <stop offset="100%" stopColor="#A68246" />
           </linearGradient>
         </defs>
-        <rect x="1.25" y="1.25" width="29.5" height="29.5" rx="6.5" fill="url(#lol-crest-bg)" stroke="url(#lol-crest-gold)" strokeWidth="1.6" />
-        {/* Outer Hextech ring accent */}
-        <circle cx="16" cy="16" r="11.2" stroke="#0AC8B9" strokeOpacity="0.45" strokeWidth="1.2" />
-        {/* Iconic sculpted golden 'L' rune */}
+        {/* Official Riot League of Legends broken golden ring (left crescent + right crescent) */}
         <path
-          d="M10.5 7.5H16.2L15.2 9.4V20.5H22.2L20.4 24.5H10.5L11.7 22.3V9.6L10.5 7.5Z"
-          fill="url(#lol-crest-gold)"
+          d="M8.5 6.9A11.8 11.8 0 0 0 8.5 25.1V21.7A8.8 8.8 0 0 1 8.5 10.3V6.9Z"
+          fill="url(#lol-official-gold)"
         />
         <path
-          d="M15.2 9.4L16.2 7.5H10.5L11.7 9.6V22.3L10.5 24.5H20.4L22.2 20.5H15.2V9.4Z"
-          stroke="#FFF3C4"
-          strokeOpacity="0.4"
-          strokeWidth="0.6"
+          d="M17.3 4.3A11.8 11.8 0 0 1 26.8 21.8H23.6A8.8 8.8 0 0 0 17.3 7.3V4.3Z"
+          fill="url(#lol-official-gold)"
+        />
+        {/* Official sculpted Riot League of Legends golden 'L' monogram */}
+        <path
+          d="M8.8 2.8H15.8V24.1H25.7L24.2 29.2H8.8L10.3 26.6V5.4L8.8 2.8Z"
+          fill="url(#lol-official-gold)"
         />
       </svg>
     );

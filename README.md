@@ -1,6 +1,6 @@
 # Atlas
 
-**Atlas** (`v0.1`) is an open-source, multi-game competitive analytics platform for meta tracking, builds, real-scale SVG tactical planning, match history, performance trends, and friend profile comparisons — with zero sign-up required and zero paid API keys.
+**Atlas** (`v0.5`) is an open-source, multi-game competitive analytics platform for meta tracking, builds, real-scale SVG tactical planning, match history, performance trends, and friend profile comparisons — with zero sign-up required and zero paid API keys.
 
 Atlas natively supports **League of Legends (Patch 26.24)** and **Deadlock**, built on a modular game-adapter registry (`src/lib/gameRegistry.ts`) and a pluggable community translation system (`src/i18n/`) so contributors can add new games or new languages with minimal boilerplate.
 
@@ -49,8 +49,8 @@ Atlas consumes free public APIs and works out of the box with no private API key
 
 ### Prerequisites
 
-- **Node.js** 20+
-- **npm** 10+
+- **Node.js** 22+
+- **Bun** 1.2+ (the repository tracks dependencies with `bun.lock`)
 
 ### Setup & Run
 
@@ -59,8 +59,8 @@ Atlas consumes free public APIs and works out of the box with no private API key
 git clone https://github.com/YOUR-USERNAME/atlas.git
 cd atlas
 
-# 2. Install dependencies
-npm install
+# 2. Install dependencies (uses bun.lock)
+bun install --frozen-lockfile
 
 # 3. (Optional) Copy environment template
 cp .env.example .env
@@ -76,11 +76,22 @@ Open `http://localhost:3000` in your browser. Atlas starts completely empty (0 p
 ## Available Scripts
 
 ```bash
-npm run dev                               # Start Express + Vite dev server (port 3000)
-npm run build                             # Build production bundle to dist/
-npm run lint                              # Run TypeScript type check (tsc --noEmit)
-npx tsx --test src/lib/analytics.test.ts  # Run unit test suite
+npm run dev              # Start Express + Vite dev server (port 3000)
+npm run lint             # Run TypeScript type check (tsc --noEmit)
+npm test                 # Run unit test suite (node:test via tsx)
+npm run build            # Build production bundle to dist/
+npm run build:gh-pages   # Build relative-path static bundle for GitHub Pages
+npm run check            # Run lint + test + production build in sequence
 ```
+
+---
+
+## GitHub Actions (CI & Pages)
+
+Atlas includes ready-to-use GitHub Actions workflows under `.github/workflows/` with **zero required repository secrets** (all APIs are public):
+
+- **`.github/workflows/ci.yml`**: Runs automatically on every `push` and `pull_request` to `main` (and via manual dispatch). Installs dependencies with `bun install --frozen-lockfile` on Node.js 22 and verifies `npm run lint`, `npm test`, `npm run build`, and `npm run build:gh-pages`.
+- **`.github/workflows/deploy-pages.yml`**: Manual-dispatch workflow (`workflow_dispatch`) to publish the static `dist/` bundle to GitHub Pages. Enable **Settings → Pages → Source: GitHub Actions**, run the workflow, and optionally uncomment the `push` trigger for automatic deploys.
 
 ---
 
@@ -106,7 +117,7 @@ npx tsx --test src/lib/analytics.test.ts  # Run unit test suite
 │   │   ├── GameIcons.tsx              # Vector game launcher emblems
 │   │   └── ...                        # Hub, Unified Dashboard, Tier List, Runes, Items, etc.
 │   └── lib/
-│       ├── version.ts                 # Centralized Atlas version (v0.1)
+│       ├── version.ts                 # Centralized Atlas version (v0.5)
 │       ├── types.ts                   # Shared TypeScript interfaces
 │       ├── gameRegistry.ts            # Modular game adapter registry
 │       ├── analytics.ts               # Pure domain calculations (tiers, KDA, map scales, profiles)

@@ -8,9 +8,19 @@ export interface TracedVectorPath {
   strokeWidth?: number;
 }
 
+export interface TracedVectorCircle {
+  cx: number;
+  cy: number;
+  r: number;
+  fill: string;
+  stroke?: string;
+  strokeWidth?: number;
+}
+
 export interface TracedVectorMap {
   bg: string | null;
   paths: TracedVectorPath[];
+  circles?: TracedVectorCircle[];
 }
 
 const mapCache = new Map<string, TracedVectorMap>();

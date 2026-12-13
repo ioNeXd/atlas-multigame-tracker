@@ -47,17 +47,20 @@ This file documents the architecture, invariants, versioning rules, and verifica
 
 ## Mandatory Verification Commands
 
-Run all three checks before finishing any change:
+Run all three checks before finishing any change (these exact checks also run in `.github/workflows/ci.yml` on Node 22 with `bun install --frozen-lockfile`):
 
 ```bash
-# 1. Unit tests
-npx tsx --test src/lib/analytics.test.ts
+# 1. Unit tests (node:test via tsx)
+npm test
 
 # 2. TypeScript type-check
 npm run lint
 
 # 3. Production Vite build
 npm run build
+
+# Or run all three together:
+npm run check
 ```
 
 ---
