@@ -643,6 +643,10 @@ export interface MatchRecord {
   resourcePerMin: number;
   damagePerMin: number;
   isLiveApiMatch?: boolean;
+  /** Official numeric match ID (e.g. Deadlock match_id) for lazy full-scoreboard expansion */
+  rawMatchId?: number;
+  /** Indicates whether full multi-player scoreboard & items have already been loaded for this match */
+  detailsLoaded?: boolean;
   damageComposition: {
     primaryLabel: string;
     primaryPct: number;
@@ -767,6 +771,8 @@ export interface LinkedAccount {
   gameId: string;
   gameName: string;
   identifier: string;
+  /** Resolved human-readable display name (e.g. Steam persona name when identifier is a numeric Steam ID) */
+  displayName?: string;
   platform: 'Riot ID' | 'Steam' | 'Outro';
   region: string;
   rankLabel: string;
@@ -855,6 +861,9 @@ export interface PlayerPerformancePoint {
 
 export interface PlayerRelationStat {
   accountId: string;
+  displayName?: string;
+  avatarUrl?: string;
+  profileUrl?: string;
   matches: number;
   wins: number;
   winRate: number;

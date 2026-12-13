@@ -1592,7 +1592,7 @@ export function CentralDashboard({
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
                             <span className="font-semibold text-sm text-slate-900 dark:text-white truncate">
-                              {acc.identifier}
+                              {acc.displayName || acc.identifier}
                             </span>
                           </div>
                           <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">

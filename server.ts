@@ -10,6 +10,7 @@ import {
   getDeadlockHeroDetail,
   getDeadlockLeaderboard,
   getDeadlockLiveSync,
+  getDeadlockMatchDetails,
   getDeadlockPlayerProfile,
   getLolCatalog,
   getLolHeroDetail,
@@ -188,6 +189,16 @@ app.get('/api/games/deadlock/player/:accountId', async (req, res) => {
     res.json(profile);
   } catch (err) {
     sendApiError(res, err, 'Falha ao consultar perfil na Deadlock API');
+  }
+});
+
+app.get('/api/games/deadlock/match/:matchId', async (req, res) => {
+  try {
+    const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
+    const details = await getDeadlockMatchDetails(String(req.params.matchId || ''), accountId);
+    res.json(details);
+  } catch (err) {
+    sendApiError(res, err, 'Falha ao consultar detalhes da partida Deadlock');
   }
 });
 

@@ -1,6 +1,6 @@
 # Atlas
 
-**Atlas** (`v0.8.1`) is an open-source, multi-game competitive analytics platform for meta tracking, builds, real-scale SVG tactical planning, match history, performance trends, and friend profile comparisons — with zero sign-up required and zero paid API keys.
+**Atlas** (`v0.8.2`) is an open-source, multi-game competitive analytics platform for meta tracking, builds, real-scale SVG tactical planning, match history, performance trends, and friend profile comparisons — with zero sign-up required and zero paid API keys.
 
 Atlas natively supports **League of Legends (Patch 26.24)** and **Deadlock**, built on a modular game-adapter registry (`src/lib/gameRegistry.ts`) and a pluggable community translation system (`src/i18n/`) so contributors can add new games or new languages with minimal boilerplate.
 

@@ -17,7 +17,10 @@ import {
 import {
   BarChart3,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
+  Loader2,
   PieChart as PieChartIcon,
   Plus,
   TrendingUp,
@@ -31,6 +34,7 @@ import {
   computeMatchComparativeStats,
   detectTurningPoints,
   formatDuration,
+  paginateItems,
   type MatchStatMetricKey,
 } from '../lib/analytics';
 import type {
@@ -56,7 +60,11 @@ interface MatchHistoryViewProps {
   onOpenAccountModal: () => void;
   onInspectHeroByName?: (heroName: string) => void;
   onInspectPlayer?: (participant: MatchParticipant) => void;
+  onExpandMatch?: (match: MatchRecord) => Promise<void> | void;
+  expandingMatchId?: string | null;
 }
+
+const MATCHES_PER_PAGE = 5;
 
 type ChartKind = 'pie' | 'area' | 'bar';
 type ComparisonScope = 'individual' | 'team' | 'match';
@@ -90,6 +98,8 @@ export function MatchHistoryView({
   onOpenAccountModal,
   onInspectHeroByName,
   onInspectPlayer,
+  onExpandMatch,
+  expandingMatchId,
 }: MatchHistoryViewProps) {
   const catalogItemMap = useMemo(() => buildCatalogItemMap(catalogItems), [catalogItems]);
 
@@ -108,8 +118,9 @@ export function MatchHistoryView({
     return merged;
   }, [overrideMatches, liveMatches, game.matches]);
 
-  const [expandedId, setExpandedId] = useState<string | null>(allMatches[0]?.id ?? null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [resultFilter, setResultFilter] = useState<'all' | 'win' | 'loss'>('all');
+  const [currentPage, setCurrentPage] = useState(1);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(
     linkedAccounts[0]?.id ?? null
   );
@@ -120,9 +131,15 @@ export function MatchHistoryView({
   const [hiddenSeriesKeys, setHiddenSeriesKeys] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    setExpandedId(allMatches[0]?.id ?? null);
+    setCurrentPage(1);
+    setExpandedId(null);
     setHiddenSeriesKeys(new Set());
   }, [game.id, allMatches[0]?.id]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+    setExpandedId(null);
+  }, [resultFilter]);
 
   useEffect(() => {
     setHiddenSeriesKeys(new Set());
@@ -152,10 +169,32 @@ export function MatchHistoryView({
         ? 'Meu Time'
         : 'Ambos os Times';
 
-  const filteredMatches = allMatches.filter((m) => {
-    if (resultFilter === 'all') return true;
-    return m.result === resultFilter;
-  });
+  const filteredMatches = useMemo(
+    () =>
+      allMatches.filter((m) => {
+        if (resultFilter === 'all') return true;
+        return m.result === resultFilter;
+      }),
+    [allMatches, resultFilter]
+  );
+
+  const pagination = useMemo(
+    () => paginateItems(filteredMatches, currentPage, MATCHES_PER_PAGE),
+    [filteredMatches, currentPage]
+  );
+
+  const handleToggleExpand = (match: MatchRecord) => {
+    const willOpen = expandedId !== match.id;
+    setExpandedId(willOpen ? match.id : null);
+    if (willOpen) {
+      void onExpandMatch?.(match);
+    }
+  };
+
+  const handlePageChange = (nextPage: number) => {
+    setCurrentPage(nextPage);
+    setExpandedId(null);
+  };
 
   const primaryAccount =
     linkedAccounts.find((a) => a.id === selectedAccountId) ?? linkedAccounts[0];
@@ -630,7 +669,7 @@ export function MatchHistoryView({
               </p>
               <div className="flex flex-wrap items-center gap-3">
                 <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
-                  {primaryAccount.identifier}
+                  {primaryAccount.displayName || primaryAccount.identifier}
                 </h2>
                 {linkedAccounts.length > 1 && (
                   <label className="inline-flex items-center gap-1.5 text-xs">
@@ -643,7 +682,7 @@ export function MatchHistoryView({
                     >
                       {linkedAccounts.map((a) => (
                         <option key={a.id} value={a.id}>
-                          {a.identifier}
+                          {a.displayName || a.identifier}
                         </option>
                       ))}
                     </select>
@@ -740,7 +779,7 @@ export function MatchHistoryView({
         </div>
       ) : (
         <div className="space-y-4">
-          {filteredMatches.map((match) => {
+          {pagination.items.map((match) => {
             const isExpanded = expandedId === match.id;
             const kda = calculateKda(match.kills, match.deaths, match.assists);
             const playerParticipant =
@@ -770,11 +809,11 @@ export function MatchHistoryView({
                 <div
                   role="button"
                   tabIndex={0}
-                  onClick={() => setExpandedId(isExpanded ? null : match.id)}
+                  onClick={() => handleToggleExpand(match)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      setExpandedId(isExpanded ? null : match.id);
+                      handleToggleExpand(match);
                     }
                   }}
                   aria-expanded={isExpanded}
@@ -845,7 +884,7 @@ export function MatchHistoryView({
 
                   {/* Player's Official Finished Items directly in Match Row WITH Hover Tooltips */}
                   {playerParticipant && (
-                    <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+                    <div className="shrink-0">
                       <ItemBuildRow
                         gameId={game.id}
                         items={playerParticipant.items}
@@ -893,6 +932,18 @@ export function MatchHistoryView({
 
                 {isExpanded && (
                   <div className="px-5 pb-6 pt-5 border-t border-[var(--theme-border)] space-y-6">
+                    {expandingMatchId === match.id && (
+                      <div className="surface-alt rounded-lg border px-4 py-3 flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300">
+                        <Loader2
+                          className="h-4 w-4 animate-spin shrink-0"
+                          style={{ color: 'var(--game-accent)' }}
+                        />
+                        <span>
+                          Carregando placar completo {game.teamSize}v{game.teamSize}, itens comprados e nomes Steam da partida...
+                        </span>
+                      </div>
+                    )}
+
                     {/* Post-Match Turning Points Analyzer */}
                     {turningPoints.length > 0 && (
                       <div className="surface-alt rounded-lg border p-4 space-y-2">
@@ -1149,6 +1200,64 @@ export function MatchHistoryView({
               </article>
             );
           })}
+
+          {/* 5-per-page Match History Pagination Controls */}
+          {pagination.totalItems > MATCHES_PER_PAGE && (
+            <nav
+              aria-label="Paginação do histórico de partidas"
+              className="surface-card rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <p className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
+                Mostrando{' '}
+                <strong className="text-slate-900 dark:text-slate-100">
+                  {pagination.startIndex + 1}–{pagination.endIndex}
+                </strong>{' '}
+                de{' '}
+                <strong className="text-slate-900 dark:text-slate-100">
+                  {pagination.totalItems}
+                </strong>{' '}
+                partidas · Página {pagination.page} de {pagination.totalPages}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={pagination.page <= 1}
+                  onClick={() => handlePageChange(pagination.page - 1)}
+                  className="surface-alt inline-flex items-center gap-1 h-8 px-2.5 rounded-md border text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>Anterior</span>
+                </button>
+
+                {Array.from({ length: pagination.totalPages }, (_, i) => i + 1).map((pageNum) => (
+                  <button
+                    key={pageNum}
+                    type="button"
+                    aria-current={pageNum === pagination.page ? 'page' : undefined}
+                    onClick={() => handlePageChange(pageNum)}
+                    className={`h-8 min-w-8 px-2 rounded-md text-xs font-mono-tabular font-semibold transition-colors ${
+                      pageNum === pagination.page
+                        ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)]'
+                        : 'surface-alt border text-slate-600 dark:text-slate-300 hover:border-[var(--game-accent)]'
+                    }`}
+                  >
+                    {pageNum}
+                  </button>
+                ))}
+
+                <button
+                  type="button"
+                  disabled={pagination.page >= pagination.totalPages}
+                  onClick={() => handlePageChange(pagination.page + 1)}
+                  className="surface-alt inline-flex items-center gap-1 h-8 px-2.5 rounded-md border text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  <span>Próxima</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </nav>
+          )}
         </div>
       )}
     </div>

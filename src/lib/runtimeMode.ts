@@ -3,8 +3,10 @@ export const ALLOWED_EXTERNAL_HOSTS = new Set([
   'raw.communitydragon.org',
   'store.steampowered.com',
   'api.steampowered.com',
+  'steamcommunity.com',
   'api.deadlock-api.com',
   'op.gg',
+  'lol-api-summoner.op.gg',
 ]);
 
 /**

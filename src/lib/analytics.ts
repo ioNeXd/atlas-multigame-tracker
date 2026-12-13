@@ -16,6 +16,7 @@ import type {
   PlayerPerformancePoint,
   PlayerProfileData,
   PlayerProfileGroup,
+  PlayerRelationStat,
   PlayerTopHeroStat,
   RankedApiProvider,
   TierEntry,
@@ -3640,6 +3641,7 @@ export interface ParsedOpggSummonerData {
   riotId: string;
   gameName: string;
   tagLine: string;
+  puuid?: string;
   opggRegion: OpggRegionCode;
   riotRegion: string;
   profileUrl: string;
@@ -3803,6 +3805,7 @@ export function parseOpggSummonerHtml(
     riotId: `${gameName}#${tagLine}`,
     gameName,
     tagLine,
+    puuid: getIdent('puuid') || undefined,
     opggRegion,
     riotRegion,
     profileUrl,
@@ -3817,6 +3820,423 @@ export function parseOpggSummonerHtml(
     recentMatches,
   };
 }
+
+// =============================================================================
+// STEAM PERSONA NAME RESOLUTION & OP.GG V3 FULL MATCH / ITEM PARSER
+// =============================================================================
+
+/**
+ * Returns true if a display name is synthetic/numeric (e.g. "795611887", "steam:795611887",
+ * "Steam #795611887", "Jogador #795611887", "Player_1887") so an authentic Steam persona
+ * name always takes priority over placeholder labels.
+ */
+export function isSyntheticSteamDisplayName(name?: string | null): boolean {
+  const clean = String(name || '').trim();
+  if (!clean) return true;
+  if (/^\d{4,17}$/.test(clean)) return true;
+  if (/^steam\s*[:#]?\s*\d{4,17}$/i.test(clean)) return true;
+  if (/^(?:jogador|player)\s*[#_:-]?\s*\d{3,17}$/i.test(clean)) return true;
+  return false;
+}
+
+/**
+ * Picks the best human-readable name for a Steam/Deadlock player:
+ * 1. Official Steam persona name (when present and non-synthetic)
+ * 2. Caller-provided non-synthetic display name
+ * 3. Fallback `Jogador #<id>`
+ */
+export function resolvePreferredDisplayName(
+  steamPersonaName?: string | null,
+  providedName?: string | null,
+  fallbackId?: string | number
+): string {
+  const persona = String(steamPersonaName || '').trim();
+  if (persona && !isSyntheticSteamDisplayName(persona)) {
+    return persona;
+  }
+  const provided = String(providedName || '').trim();
+  if (provided && !isSyntheticSteamDisplayName(provided)) {
+    return provided;
+  }
+  if (persona) return persona;
+  const idStr = String(fallbackId ?? '').trim().replace(/^steam:/i, '');
+  return idStr ? `Jogador #${idStr}` : 'Jogador';
+}
+
+/**
+ * Pure parser for Steam Community public XML profiles (`https://steamcommunity.com/profiles/<steam64>/?xml=1`).
+ */
+export function parseSteamCommunityProfileXml(
+  xml: string
+): { personaname?: string; avatarUrl?: string; profileUrl?: string } | null {
+  if (!xml || !xml.includes('<profile>')) return null;
+  const nameMatch =
+    xml.match(/<steamID><!\[CDATA\[([\s\S]*?)\]\]><\/steamID>/i) ||
+    xml.match(/<steamID>([^<]+)<\/steamID>/i);
+  const avatarMatch =
+    xml.match(/<avatarFull><!\[CDATA\[([\s\S]*?)\]\]><\/avatarFull>/i) ||
+    xml.match(/<avatarMedium><!\[CDATA\[([\s\S]*?)\]\]><\/avatarMedium>/i) ||
+    xml.match(/<avatarFull>([^<]+)<\/avatarFull>/i);
+  const steam64Match = xml.match(/<steamID64>(\d{17})<\/steamID64>/i);
+
+  const personaname = nameMatch?.[1]?.trim();
+  if (!personaname) return null;
+  const avatarUrl = avatarMatch?.[1]?.trim();
+  const profileUrl = steam64Match?.[1]
+    ? `https://steamcommunity.com/profiles/${steam64Match[1]}/`
+    : undefined;
+
+  return {
+    personaname,
+    avatarUrl: avatarUrl && /^https:\/\//i.test(avatarUrl) ? avatarUrl : undefined,
+    profileUrl,
+  };
+}
+
+export interface OpggV3GameParticipantRaw {
+  summoner?: {
+    puuid?: string;
+    game_name?: string;
+    tagline?: string;
+    name?: string;
+    profile_image_url?: string;
+  };
+  team_key?: string;
+  champion_id?: number;
+  position?: string;
+  items?: Array<number | null>;
+  trinket_item?: number | null;
+  stats?: {
+    kill?: number;
+    death?: number;
+    assist?: number;
+    minion_kill?: number;
+    neutral_minion_kill?: number;
+    gold_earned?: number;
+    total_damage_dealt_to_champions?: number;
+    physical_damage_dealt_to_champions?: number;
+    magic_damage_dealt_player?: number;
+    total_damage_taken?: number;
+    damage_dealt_to_objectives?: number;
+    total_heal?: number;
+    vision_score?: number;
+    result?: string;
+    op_score?: number;
+  };
+}
+
+export interface OpggV3GameRaw {
+  id?: string;
+  created_at?: string;
+  game_map?: string;
+  game_type?: string;
+  queue_id?: number;
+  game_length_second?: number;
+  is_remake?: boolean;
+  participants?: OpggV3GameParticipantRaw[];
+}
+
+function mapOpggPositionToPtBr(position?: string, fallbackRole = 'Versátil'): string {
+  const pos = String(position || '').toUpperCase();
+  if (pos === 'TOP') return 'Topo';
+  if (pos === 'JUNGLE') return 'Selva';
+  if (pos === 'MID' || pos === 'MIDDLE') return 'Meio';
+  if (pos === 'ADC' || pos === 'BOTTOM' || pos === 'BOT') return 'Atirador';
+  if (pos === 'SUPPORT' || pos === 'UTILITY') return 'Suporte';
+  return fallbackRole;
+}
+
+function formatOpggV3QueuePtBr(gameType?: string, queueId?: number): string {
+  if (queueId === 420) return 'Ranqueada Solo/Duo';
+  if (queueId === 440) return 'Ranqueada Flex';
+  if (queueId === 450) return 'ARAM';
+  if (queueId === 1700) return 'Arena';
+  if (queueId === 400) return 'Normal Alternada';
+  if (queueId === 490) return 'Jogo Rápido';
+  const upper = String(gameType || '').toUpperCase();
+  if (upper.includes('SOLO')) return 'Ranqueada Solo/Duo';
+  if (upper.includes('FLEX')) return 'Ranqueada Flex';
+  if (upper.includes('ARAM')) return 'ARAM';
+  if (upper.includes('ARENA')) return 'Arena';
+  if (upper.includes('QUICK') || upper.includes('SWIFT')) return 'Jogo Rápido';
+  if (upper.includes('NORMAL') || upper.includes('DRAFT')) return 'Normal Alternada';
+  if (upper.includes('URF')) return 'URF';
+  return gameType || 'Ranqueada Solo/Duo';
+}
+
+function formatRelativeAgeLabelPtBr(timestampMs: number, nowMs = Date.now()): string {
+  const diffMs = Math.max(0, nowMs - timestampMs);
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 60) return `há ${Math.max(1, mins)} min`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `há ${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return `há ${days}d`;
+  const months = Math.floor(days / 30);
+  return `há ${months}m`;
+}
+
+export interface ParsedOpggV3GamesResult {
+  matches: MatchRecord[];
+  frequentMates: PlayerRelationStat[];
+  frequentEnemies: PlayerRelationStat[];
+}
+
+/**
+ * Pure parser converting OP.GG v3 `/summoners/{puuid}/games` payloads into full 10-player
+ * Atlas `MatchRecord` entries (including all 6 official items + trinket mapped against Data Dragon)
+ * plus authentic `frequentMates` and `frequentEnemies` with official OP.GG profile links.
+ */
+export function parseOpggV3GamesPayload(
+  rawGames: OpggV3GameRaw[],
+  ctx: {
+    targetPuuid?: string;
+    targetRiotId: string;
+    opggRegion: OpggRegionCode;
+    riotRegion: string;
+    patch: string;
+    ddragonVersion: string;
+    heroes: TierEntry[];
+    catalogItems: CatalogItem[];
+    nowMs?: number;
+  }
+): ParsedOpggV3GamesResult {
+  const heroByNumericId = new Map<number, TierEntry>();
+  for (const h of ctx.heroes) {
+    if (typeof h.numericId === 'number') {
+      heroByNumericId.set(h.numericId, h);
+    }
+  }
+  const itemById = new Map<string, CatalogItem>();
+  for (const it of ctx.catalogItems) {
+    itemById.set(String(it.id), it);
+  }
+
+  const targetLower = ctx.targetRiotId.trim().toLowerCase();
+  const targetGameNameLower = targetLower.split('#')[0];
+  const nowMs = ctx.nowMs ?? Date.now();
+
+  const FALLBACK_LOL_TRINKET_NAMES: Record<string, string> = {
+    '3340': 'Sentinela Invisível',
+    '3363': 'Alteração Vidente',
+    '3364': 'Lente do Oráculo',
+    '2055': 'Sentinela de Controle',
+    '3513': 'Olho do Arauto',
+  };
+
+  const resolveItemSlot = (rawItemId?: number | null): ParticipantItemSlot | undefined => {
+    const idNum = Number(rawItemId || 0);
+    if (!Number.isFinite(idNum) || idNum <= 0) return undefined;
+    const idStr = String(idNum);
+    const cat = itemById.get(idStr);
+    return {
+      name: cat?.name || FALLBACK_LOL_TRINKET_NAMES[idStr] || `Item #${idStr}`,
+      officialId: idStr,
+      iconUrl:
+        cat?.iconUrl ||
+        `https://ddragon.leagueoflegends.com/cdn/${ctx.ddragonVersion}/img/item/${idStr}.png`,
+      cost: cat?.cost,
+    };
+  };
+
+  const mateAgg = new Map<
+    string,
+    { accountId: string; displayName: string; avatarUrl?: string; profileUrl?: string; matches: number; wins: number }
+  >();
+  const enemyAgg = new Map<
+    string,
+    { accountId: string; displayName: string; avatarUrl?: string; profileUrl?: string; matches: number; wins: number }
+  >();
+
+  const matches: MatchRecord[] = [];
+  const seenIds = new Set<string>();
+
+  for (let idx = 0; idx < rawGames.length; idx++) {
+    const g = rawGames[idx];
+    if (!g || !Array.isArray(g.participants) || g.participants.length === 0) continue;
+
+    const matchId = String(g.id || `opgg-v3-${ctx.opggRegion}-${idx}`);
+    if (seenIds.has(matchId)) continue;
+    seenIds.add(matchId);
+
+    const meRaw =
+      g.participants.find((p) => ctx.targetPuuid && p.summoner?.puuid === ctx.targetPuuid) ||
+      g.participants.find((p) => {
+        const gn = (p.summoner?.game_name || p.summoner?.name || '').trim().toLowerCase();
+        const tag = (p.summoner?.tagline || '').trim().toLowerCase();
+        if (gn && tag && `${gn}#${tag}` === targetLower) return true;
+        return gn === targetGameNameLower;
+      });
+    if (!meRaw) continue;
+
+    const durationSeconds = Math.max(180, Number(g.game_length_second) || 1740);
+    const durationMin = Math.max(1, durationSeconds / 60);
+    const parsedTs = g.created_at ? Date.parse(g.created_at) : NaN;
+    const timestampMs = Number.isFinite(parsedTs) ? parsedTs : nowMs - idx * 3600 * 1000;
+    const myTeamKey = (meRaw.team_key || 'BLUE').toUpperCase();
+    const myWon = String(meRaw.stats?.result || '').toUpperCase() === 'WIN';
+
+    const participants: MatchParticipant[] = g.participants.map((p) => {
+      const isMe = p === meRaw;
+      const gName = (p.summoner?.game_name || p.summoner?.name || '').trim();
+      const tag = (p.summoner?.tagline || '').trim();
+      const riotId =
+        gName && tag
+          ? `${gName}#${tag}`
+          : gName || (isMe ? ctx.targetRiotId : 'Invocador');
+      const hero = typeof p.champion_id === 'number' ? heroByNumericId.get(p.champion_id) : undefined;
+      const champName = hero?.name || `Campeão #${p.champion_id ?? '?'}`;
+      const champKey = hero?.assetKey || String(p.champion_id ?? 'Ahri');
+      const role = mapOpggPositionToPtBr(p.position, hero?.lanes?.[0] || hero?.role || 'Versátil');
+
+      const kills = Number(p.stats?.kill) || 0;
+      const deaths = Number(p.stats?.death) || 0;
+      const assists = Number(p.stats?.assist) || 0;
+      const csTotal =
+        (Number(p.stats?.minion_kill) || 0) + (Number(p.stats?.neutral_minion_kill) || 0);
+      const csPerMin = Number((csTotal / durationMin).toFixed(1));
+      const gold = Number(p.stats?.gold_earned) || 0;
+      const dmgChamps = Number(p.stats?.total_damage_dealt_to_champions) || 0;
+      const dmgTaken = Number(p.stats?.total_damage_taken) || 0;
+      const objDmg = Number(p.stats?.damage_dealt_to_objectives) || 0;
+      const heal = Number(p.stats?.total_heal) || 0;
+      const vision = Number(p.stats?.vision_score) || 0;
+      const opScore = Number(p.stats?.op_score);
+
+      const items = (Array.isArray(p.items) ? p.items : [])
+        .map((id) => resolveItemSlot(id))
+        .filter((slot): slot is ParticipantItemSlot => Boolean(slot))
+        .slice(0, 6);
+      const trinket = resolveItemSlot(p.trinket_item);
+      const team: 'teamA' | 'teamB' =
+        (p.team_key || 'BLUE').toUpperCase() === 'BLUE' ? 'teamA' : 'teamB';
+
+      // Track real frequent mates / enemies across the 30-match sample
+      if (!isMe && gName) {
+        const key = p.summoner?.puuid || riotId.toLowerCase();
+        const sameTeam = (p.team_key || '').toUpperCase() === myTeamKey;
+        const targetMap = sameTeam ? mateAgg : enemyAgg;
+        const prev = targetMap.get(key) ?? {
+          accountId: riotId,
+          displayName: riotId,
+          avatarUrl: p.summoner?.profile_image_url,
+          profileUrl: buildOpggProfileUrl(ctx.opggRegion, gName, tag || ctx.riotRegion),
+          matches: 0,
+          wins: 0,
+        };
+        prev.matches += 1;
+        if (myWon) prev.wins += 1;
+        targetMap.set(key, prev);
+      }
+
+      return {
+        playerName: riotId,
+        tagOrId: riotId,
+        isCurrentUser: isMe,
+        character: champName,
+        characterAssetKey: champKey,
+        portraitUrl:
+          hero?.portraitUrl ||
+          `https://ddragon.leagueoflegends.com/cdn/${ctx.ddragonVersion}/img/champion/${champKey}.png`,
+        role,
+        team,
+        kills,
+        deaths,
+        assists,
+        farmOrDenies: `${csTotal} CS (${csPerMin}/m)${
+          Number.isFinite(opScore) && opScore > 0 ? ` · OP ${opScore.toFixed(1)}` : ''
+        }`,
+        resourceTotal: gold,
+        damageToHeroes: dmgChamps,
+        damageTaken: dmgTaken,
+        objectiveDamage: objDmg,
+        healingDone: heal,
+        visionScore: vision,
+        items,
+        trinket,
+      };
+    });
+
+    const mePart = participants.find((p) => p.isCurrentUser) ?? participants[0];
+    const phys = Math.max(0, Number(meRaw.stats?.physical_damage_dealt_to_champions) || 0);
+    const magic = Math.max(0, Number(meRaw.stats?.magic_damage_dealt_player) || 0);
+    const totalDmg = Math.max(1, mePart.damageToHeroes || phys + magic);
+    const trueDmg = Math.max(0, totalDmg - phys - magic);
+    const physPct = Math.round((phys / totalDmg) * 100);
+    const magicPct = Math.round((magic / totalDmg) * 100);
+    const truePct = Math.max(0, 100 - physPct - magicPct);
+
+    const teamAKills = participants
+      .filter((p) => p.team === 'teamA')
+      .reduce((s, p) => s + p.kills, 0);
+    const teamBKills = participants
+      .filter((p) => p.team === 'teamB')
+      .reduce((s, p) => s + p.kills, 0);
+
+    matches.push({
+      id: matchId,
+      gameId: 'lol',
+      queueName: formatOpggV3QueuePtBr(g.game_type, g.queue_id),
+      result: myWon ? 'win' : 'loss',
+      durationSeconds,
+      playedAtLabel: formatRelativeAgeLabelPtBr(timestampMs, nowMs),
+      timestampMs,
+      patch: ctx.patch,
+      playerCharacter: mePart.character,
+      playerAssetKey: mePart.characterAssetKey,
+      playerPortraitUrl: mePart.portraitUrl,
+      playerRole: mePart.role,
+      kills: mePart.kills,
+      deaths: mePart.deaths,
+      assists: mePart.assists,
+      resourcePerMin: Math.round(mePart.resourceTotal / durationMin),
+      damagePerMin: Math.round(mePart.damageToHeroes / durationMin),
+      isLiveApiMatch: true,
+      detailsLoaded: true,
+      damageComposition: {
+        primaryLabel: 'Físico',
+        primaryPct: physPct,
+        secondaryLabel: 'Mágico',
+        secondaryPct: magicPct,
+        utilityLabel: 'Verdadeiro',
+        utilityPct: trueDmg > 0 ? truePct : Math.max(0, 100 - physPct - magicPct),
+      },
+      teamAName: 'Time Azul',
+      teamBName: 'Time Vermelho',
+      teamAKills,
+      teamBKills,
+      participants,
+      timeline: [],
+    });
+  }
+
+  const toRelations = (
+    map: Map<
+      string,
+      { accountId: string; displayName: string; avatarUrl?: string; profileUrl?: string; matches: number; wins: number }
+    >
+  ): PlayerRelationStat[] =>
+    Array.from(map.values())
+      .filter((r) => r.matches >= 2)
+      .sort((a, b) => b.matches - a.matches || b.wins - a.wins)
+      .slice(0, 5)
+      .map((r) => ({
+        accountId: r.accountId,
+        displayName: r.displayName,
+        avatarUrl: r.avatarUrl,
+        profileUrl: r.profileUrl,
+        matches: r.matches,
+        wins: r.wins,
+        winRate: Number(((r.wins / Math.max(1, r.matches)) * 100).toFixed(1)),
+      }));
+
+  return {
+    matches,
+    frequentMates: toRelations(mateAgg),
+    frequentEnemies: toRelations(enemyAgg),
+  };
+}
+
 
 
 

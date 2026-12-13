@@ -855,7 +855,7 @@ export function AccountModal({
                       />
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                          {acc.identifier}
+                          {acc.displayName || acc.identifier}
                         </p>
                         <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                           {acc.gameName} · {acc.region} · {acc.rankLabel}
@@ -874,7 +874,7 @@ export function AccountModal({
                         onRemoveAccount(acc.id);
                         setHasUnsyncedChanges(true);
                       }}
-                      aria-label={`Remover ${acc.identifier}`}
+                      aria-label={`Remover ${acc.displayName || acc.identifier}`}
                       className="p-1.5 rounded-md text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 transition-colors"
                     >
                       <Trash2 className="h-4 w-4" />

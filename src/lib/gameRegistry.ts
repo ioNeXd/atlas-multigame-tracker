@@ -4,6 +4,7 @@ import type {
   LiveGameCatalog,
   LiveHeroDetail,
   LiveSyncResult,
+  MatchParticipant,
   PlayerProfileData,
   PlayerSearchHit,
 } from './types';
@@ -1337,6 +1338,42 @@ export async function fetchGamePlayerProfile(
     // Graceful fallback
   }
   return null;
+}
+
+export interface DeadlockMatchDetailResponse {
+  matchId: number;
+  durationSeconds?: number;
+  teamAKills: number;
+  teamBKills: number;
+  damagePerMin?: number;
+  participants: MatchParticipant[];
+}
+
+export async function fetchDeadlockMatchDetails(
+  matchId: number | string,
+  accountId?: string
+): Promise<DeadlockMatchDetailResponse | null> {
+  const qs = new URLSearchParams();
+  if (accountId) qs.set('accountId', accountId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+
+  const backendData = await fetchBackendJson<DeadlockMatchDetailResponse>(
+    `/api/games/deadlock/match/${encodeURIComponent(String(matchId))}${suffix}`
+  );
+  if (backendData) {
+    return backendData;
+  }
+
+  if (backendState === 'available') {
+    return null;
+  }
+
+  try {
+    const engine = await loadStaticEngine();
+    return await engine.getDeadlockMatchDetails(matchId, accountId);
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchDeadlockLeaderboard(

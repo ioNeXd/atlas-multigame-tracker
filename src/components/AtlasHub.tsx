@@ -140,6 +140,7 @@ export function AtlasHub({
     const matchedAccounts = accounts.filter(
       (a) =>
         a.identifier.toLowerCase().includes(q) ||
+        (a.displayName?.toLowerCase().includes(q) ?? false) ||
         a.gameName.toLowerCase().includes(q) ||
         a.platform.toLowerCase().includes(q) ||
         a.rankLabel.toLowerCase().includes(q)
@@ -374,7 +375,7 @@ export function AtlasHub({
                             className="w-full flex items-center justify-between px-2.5 py-2 rounded-md text-left text-xs font-medium text-slate-900 dark:text-slate-100 hover:bg-slate-500/10 transition-colors"
                           >
                             <span className="truncate">
-                              {acc.identifier}{' '}
+                              {acc.displayName || acc.identifier}{' '}
                               <span className="text-slate-500 dark:text-slate-400 font-normal">
                                 · {acc.gameName} · {acc.rankLabel}
                               </span>
@@ -552,7 +553,7 @@ export function AtlasHub({
                           />
                           <div className="min-w-0">
                             <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                              {primaryAcc.identifier}
+                              {primaryAcc.displayName || primaryAcc.identifier}
                             </p>
                             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                               {primaryAcc.rankLabel} · {primaryAcc.lpOrRating} ·{' '}

@@ -10,6 +10,7 @@ import { Sidebar, type ActiveRoute } from './components/Sidebar';
 import { TranslationPanelModal } from './components/TranslationPanelModal';
 import { useI18n } from './i18n/I18nContext';
 import {
+  isSyntheticSteamDisplayName,
   normalizeDeadlockAccountId,
   resolveAccessibleThemeColors,
   selectBestSteamSearchHit,
@@ -262,7 +263,10 @@ export default function App() {
       const existingProfiles = norm.profiles ?? [];
       if (existingProfiles.length === 0) {
         const inferredName =
-          account.identifier.replace(/^steam:/i, '').split('#')[0].trim() || 'Meu Perfil';
+          (account.displayName || account.identifier)
+            .replace(/^steam:/i, '')
+            .split('#')[0]
+            .trim() || 'Meu Perfil';
         const newId = `profile-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         return normalizeCookieProfile({
           ...norm,
@@ -388,8 +392,17 @@ export default function App() {
           }
         }
 
+        const preferredNameHint =
+          acc.gameId === 'deadlock'
+            ? acc.displayName && !isSyntheticSteamDisplayName(acc.displayName)
+              ? acc.displayName
+              : !isSyntheticSteamDisplayName(acc.identifier)
+                ? acc.identifier
+                : undefined
+            : acc.displayName || acc.identifier;
+
         const livePlayer = await fetchGamePlayerProfile(acc.gameId, lookupId, {
-          name: acc.identifier,
+          name: preferredNameHint,
           avatar: resolvedAvatar,
           region: acc.region,
           forceRefresh,
@@ -411,6 +424,7 @@ export default function App() {
               : 0;
 
           const patch: Partial<LinkedAccount> = {
+            displayName: livePlayer.displayName || acc.displayName,
             region: livePlayer.region || acc.region,
             rankLabel: livePlayer.rankLabel || 'Unranked',
             lpOrRating: livePlayer.lpOrRating || 'API',

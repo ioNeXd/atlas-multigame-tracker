@@ -35,6 +35,10 @@ function sanitizeAccount(raw: Partial<LinkedAccount>, fallbackIdx: number): Link
     gameId: String(raw.gameId || 'lol'),
     gameName: String(raw.gameName || (raw.gameId === 'deadlock' ? 'Deadlock' : 'League of Legends')),
     identifier: String(raw.identifier || 'Jogador'),
+    displayName:
+      typeof raw.displayName === 'string' && raw.displayName.trim()
+        ? raw.displayName.trim()
+        : undefined,
     platform: raw.platform === 'Steam' || raw.platform === 'Outro' ? raw.platform : 'Riot ID',
     region: String(raw.region || 'BR1'),
     rankLabel: String(raw.rankLabel || 'Unranked'),
@@ -84,7 +88,11 @@ export function normalizeCookieProfile(raw?: Partial<CookieProfile> | null): Coo
   } else if (Array.isArray(raw.linkedAccounts) && raw.linkedAccounts.length > 0) {
     // Migrate legacy v1 profile seamlessly into main profile
     const migratedAccounts = raw.linkedAccounts.map((a, idx) => sanitizeAccount(a, idx));
-    const firstHandle = migratedAccounts[0]?.identifier.replace(/^steam:/i, '').split('#')[0];
+    const firstHandle = (
+      migratedAccounts[0]?.displayName || migratedAccounts[0]?.identifier || ''
+    )
+      .replace(/^steam:/i, '')
+      .split('#')[0];
     profiles = [
       {
         id: 'profile-main',
@@ -140,6 +148,7 @@ interface CompactAccountPayload {
   g: string;
   gn: string;
   i: string;
+  dn?: string;
   p: LinkedAccount['platform'];
   r: string;
   rk: string;
@@ -163,6 +172,7 @@ function compactAccount(a: LinkedAccount): CompactAccountPayload {
     g: a.gameId,
     gn: a.gameName,
     i: a.identifier,
+    ...(a.displayName && a.displayName !== a.identifier ? { dn: a.displayName.slice(0, 48) } : {}),
     p: a.platform,
     r: a.region,
     rk: a.rankLabel,
@@ -180,6 +190,7 @@ function expandAccount(a: CompactAccountPayload): LinkedAccount {
     gameId: a.g,
     gameName: a.gn,
     identifier: a.i,
+    ...(a.dn ? { displayName: a.dn } : {}),
     platform: a.p,
     region: a.r,
     rankLabel: a.rk,

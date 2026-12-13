@@ -29,12 +29,14 @@ import {
 import {
   buildOpggProfileUrl,
   formatPlaytimeHours,
+  isSyntheticSteamDisplayName,
   normalizeDeadlockAccountId,
   parseLolPlayerQuery,
   selectBestSteamSearchHit,
   steamAccountIdToProfileUrl,
 } from '../lib/analytics';
 import {
+  fetchDeadlockMatchDetails,
   fetchGamePlayerProfile,
   searchGamePlayers,
 } from '../lib/gameRegistry';
@@ -44,6 +46,7 @@ import type {
   LinkedAccount,
   LiveGameCatalog,
   MatchParticipant,
+  MatchRecord,
   PlayerProfileData,
   PlayerSearchHit,
 } from '../lib/types';
@@ -115,6 +118,8 @@ export function PlayerProfileView({
   const [chartMetric, setChartMetric] = useState<PlayerChartMetric>('all');
   const [heroFilter, setHeroFilter] = useState<string>('all');
   const [avatarFailed, setAvatarFailed] = useState(false);
+  const [expandingMatchId, setExpandingMatchId] = useState<string | null>(null);
+  const [enrichedMatchesById, setEnrichedMatchesById] = useState<Record<string, MatchRecord>>({});
   const requestSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
 
@@ -132,6 +137,8 @@ export function PlayerProfileView({
     setSelectedAccountId(linkedAccounts[0]?.id ?? null);
     setHeroFilter('all');
     setAvatarFailed(false);
+    setExpandingMatchId(null);
+    setEnrichedMatchesById({});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [game.id]);
 
@@ -225,7 +232,48 @@ export function PlayerProfileView({
 
   useEffect(() => {
     setAvatarFailed(false);
+    setEnrichedMatchesById({});
+    setExpandingMatchId(null);
   }, [displayedProfile?.identifier, displayedProfile?.avatarUrl]);
+
+  const resolvedMatches = useMemo(() => {
+    const base = displayedProfile?.matches ?? [];
+    if (Object.keys(enrichedMatchesById).length === 0) return base;
+    return base.map((m) => enrichedMatchesById[m.id] ?? m);
+  }, [displayedProfile?.matches, enrichedMatchesById]);
+
+  const handleExpandMatch = async (match: MatchRecord) => {
+    if (
+      game.id !== 'deadlock' ||
+      !match.rawMatchId ||
+      match.detailsLoaded ||
+      enrichedMatchesById[match.id]
+    ) {
+      return;
+    }
+    const targetIdentifier = displayedProfile?.identifier;
+    setExpandingMatchId(match.id);
+    try {
+      const details = await fetchDeadlockMatchDetails(match.rawMatchId, targetIdentifier);
+      if (details && details.participants.length >= 2) {
+        const updated: MatchRecord = {
+          ...match,
+          durationSeconds: details.durationSeconds ?? match.durationSeconds,
+          teamAKills: details.teamAKills,
+          teamBKills: details.teamBKills,
+          damagePerMin: details.damagePerMin ?? match.damagePerMin,
+          participants: details.participants,
+          detailsLoaded: true,
+        };
+        setEnrichedMatchesById((prev) => ({
+          ...prev,
+          [match.id]: updated,
+        }));
+      }
+    } finally {
+      setExpandingMatchId((prev) => (prev === match.id ? null : prev));
+    }
+  };
 
   const leftPaneRef = useRef<HTMLElement>(null);
   const rightPaneRef = useRef<HTMLDivElement>(null);
@@ -245,8 +293,12 @@ export function PlayerProfileView({
     try {
       const targetRegion =
         hit.region || (game.id === 'lol' ? lolRegion || undefined : undefined);
+      const safeNameHint =
+        game.id === 'deadlock' && isSyntheticSteamDisplayName(hit.displayName)
+          ? undefined
+          : hit.displayName;
       const data = await fetchGamePlayerProfile(game.id, hit.id, {
-        name: hit.displayName,
+        name: safeNameHint,
         avatar: hit.avatarUrl,
         region: targetRegion,
         forceRefresh,
@@ -449,15 +501,17 @@ export function PlayerProfileView({
 
   const handleQuickLinkInspected = () => {
     if (!inspectedProfile) return;
+    const normalizedDeadlockId =
+      game.id === 'deadlock'
+        ? normalizeDeadlockAccountId(inspectedProfile.identifier) || inspectedProfile.identifier
+        : inspectedProfile.displayName;
     const newAcc: LinkedAccount = {
       id: `acc-${Date.now()}`,
       gameId: game.id,
       gameName: game.name,
       platform: game.id === 'lol' ? 'Riot ID' : 'Steam',
-      identifier:
-        game.id === 'deadlock' && /^\d+$/.test(inspectedProfile.identifier)
-          ? inspectedProfile.identifier
-          : inspectedProfile.displayName,
+      identifier: normalizedDeadlockId,
+      displayName: inspectedProfile.displayName,
       region: inspectedProfile.region || (game.id === 'lol' ? 'BR1' : 'Global'),
       rankLabel: inspectedProfile.rankLabel,
       lpOrRating: inspectedProfile.lpOrRating,
@@ -710,7 +764,8 @@ export function PlayerProfileView({
             <Loader2 className="h-6 w-6 animate-spin" style={{ color: 'var(--game-accent)' }} />
             <div className="space-y-1">
               <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Sincronizando dados reais de {activeLinkedAccount.identifier}
+                Sincronizando dados reais de{' '}
+                {activeLinkedAccount.displayName || activeLinkedAccount.identifier}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Buscando patente atual, histórico de partidas e dano diretamente na API de {game.name}...
@@ -729,11 +784,12 @@ export function PlayerProfileView({
               <AlertCircle className="h-5 w-5" />
             </div>
             <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-              Não foi possível carregar {activeLinkedAccount.identifier}
+              Não foi possível carregar{' '}
+              {activeLinkedAccount.displayName || activeLinkedAccount.identifier}
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
               {activeAccountSyncError ||
-                `Nenhum dado público encontrado para ${activeLinkedAccount.identifier} na API de ${game.name}.`}
+                `Nenhum dado público encontrado para ${activeLinkedAccount.displayName || activeLinkedAccount.identifier} na API de ${game.name}.`}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -898,7 +954,7 @@ export function PlayerProfileView({
                       >
                         {linkedAccounts.map((a) => (
                           <option key={a.id} value={a.id}>
-                            {a.identifier}
+                            {a.displayName || a.identifier}
                           </option>
                         ))}
                       </select>
@@ -981,7 +1037,9 @@ export function PlayerProfileView({
                   {!linkedAccounts.some(
                     (a) =>
                       a.identifier.toLowerCase() === inspectedProfile.displayName.toLowerCase() ||
-                      a.identifier.toLowerCase() === inspectedProfile.identifier.toLowerCase()
+                      a.identifier.toLowerCase() === inspectedProfile.identifier.toLowerCase() ||
+                      (a.displayName &&
+                        a.displayName.toLowerCase() === inspectedProfile.displayName.toLowerCase())
                   ) && (
                     <button
                       type="button"
@@ -1266,7 +1324,7 @@ export function PlayerProfileView({
                 </section>
               )}
 
-              {/* Card D: Frequent Duos & Rivals (Real Deadlock API /mate-stats & /enemy-stats) */}
+              {/* Card D: Frequent Duos & Rivals (Resolved Real Steam / Riot Names + Official Profile Links) */}
               {((displayedProfile.frequentMates?.length ?? 0) > 0 ||
                 (displayedProfile.frequentEnemies?.length ?? 0) > 0) && (
                 <section
@@ -1285,40 +1343,92 @@ export function PlayerProfileView({
                       <p className="px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 surface-alt">
                         Aliados (Duos)
                       </p>
-                      {displayedProfile.frequentMates.slice(0, 5).map((m) => (
-                        <button
-                          key={`mate-${m.accountId}`}
-                          type="button"
-                          onClick={() =>
-                            handleLoadPlayer({
-                              id: m.accountId,
-                              displayName: `Jogador #${m.accountId}`,
-                              subtitle: `Steam #${m.accountId}`,
-                            })
-                          }
-                          className="w-full px-4 py-2 flex items-center justify-between gap-2 text-xs hover:bg-slate-500/5 transition-colors text-left"
-                        >
-                          <span className="font-mono-tabular font-medium text-slate-900 dark:text-slate-100">
-                            Steam #{m.accountId}
-                          </span>
-                          <span className="font-mono-tabular text-[11px]">
-                            <span className="text-slate-500 dark:text-slate-400 mr-2">
-                              {m.matches}j
-                            </span>
-                            <strong
-                              className={
-                                m.winRate >= 52
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : m.winRate < 48
-                                    ? 'text-rose-500'
-                                    : 'text-slate-800 dark:text-slate-200'
+                      {displayedProfile.frequentMates.slice(0, 5).map((m) => {
+                        const label = m.displayName?.trim() || m.accountId;
+                        const officialUrl =
+                          m.profileUrl ||
+                          (game.id === 'deadlock'
+                            ? steamAccountIdToProfileUrl(m.accountId) || undefined
+                            : undefined);
+                        return (
+                          <div
+                            key={`mate-${m.accountId}`}
+                            className="px-3.5 py-2 flex items-center justify-between gap-2 hover:bg-slate-500/5 transition-colors"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleLoadPlayer({
+                                  id: m.accountId,
+                                  displayName: label,
+                                  avatarUrl: m.avatarUrl,
+                                  region: game.id === 'lol' ? displayedProfile.region : undefined,
+                                  subtitle:
+                                    game.id === 'deadlock'
+                                      ? `Steam · ${m.accountId}`
+                                      : `Riot ID · ${displayedProfile.region}`,
+                                })
                               }
+                              title={`Abrir perfil de ${label} no Atlas`}
+                              className="flex-1 min-w-0 flex items-center justify-between gap-2 text-xs text-left group"
                             >
-                              {m.winRate.toFixed(0)}%
-                            </strong>
-                          </span>
-                        </button>
-                      ))}
+                              <span className="flex items-center gap-2 min-w-0">
+                                {m.avatarUrl ? (
+                                  <img
+                                    src={m.avatarUrl}
+                                    alt={label}
+                                    referrerPolicy="no-referrer"
+                                    className="h-5 w-5 rounded object-cover border border-[var(--theme-border)] shrink-0"
+                                  />
+                                ) : (
+                                  <span className="h-5 w-5 rounded surface-alt border flex items-center justify-center text-[9px] font-bold text-slate-500 shrink-0">
+                                    {label.slice(0, 2).toUpperCase()}
+                                  </span>
+                                )}
+                                <span className="font-medium text-slate-900 dark:text-slate-100 truncate group-hover:underline group-hover:text-[var(--game-accent)]">
+                                  {label}
+                                </span>
+                              </span>
+                              <span className="font-mono-tabular text-[11px] shrink-0">
+                                <span className="text-slate-500 dark:text-slate-400 mr-1.5">
+                                  {m.matches}j
+                                </span>
+                                <strong
+                                  className={
+                                    m.winRate >= 52
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : m.winRate < 48
+                                        ? 'text-rose-500'
+                                        : 'text-slate-800 dark:text-slate-200'
+                                  }
+                                >
+                                  {m.winRate.toFixed(0)}%
+                                </strong>
+                              </span>
+                            </button>
+                            {officialUrl && (
+                              <a
+                                href={officialUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={
+                                  game.id === 'deadlock'
+                                    ? `Abrir perfil oficial de ${label} na Steam`
+                                    : `Abrir perfil oficial de ${label} no OP.GG`
+                                }
+                                aria-label={
+                                  game.id === 'deadlock'
+                                    ? `Abrir perfil oficial de ${label} na Steam`
+                                    : `Abrir perfil oficial de ${label} no OP.GG`
+                                }
+                                className="p-1 rounded text-slate-400 hover:text-[var(--game-accent)] hover:bg-slate-500/10 transition-colors shrink-0"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" />
+                              </a>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -1327,40 +1437,92 @@ export function PlayerProfileView({
                       <p className="px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 surface-alt">
                         Rivais Frequentes
                       </p>
-                      {displayedProfile.frequentEnemies.slice(0, 5).map((en) => (
-                        <button
-                          key={`enemy-${en.accountId}`}
-                          type="button"
-                          onClick={() =>
-                            handleLoadPlayer({
-                              id: en.accountId,
-                              displayName: `Jogador #${en.accountId}`,
-                              subtitle: `Steam #${en.accountId}`,
-                            })
-                          }
-                          className="w-full px-4 py-2 flex items-center justify-between gap-2 text-xs hover:bg-slate-500/5 transition-colors text-left"
-                        >
-                          <span className="font-mono-tabular font-medium text-slate-900 dark:text-slate-100">
-                            Steam #{en.accountId}
-                          </span>
-                          <span className="font-mono-tabular text-[11px]">
-                            <span className="text-slate-500 dark:text-slate-400 mr-2">
-                              {en.matches}j
-                            </span>
-                            <strong
-                              className={
-                                en.winRate >= 52
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : en.winRate < 48
-                                    ? 'text-rose-500'
-                                    : 'text-slate-800 dark:text-slate-200'
+                      {displayedProfile.frequentEnemies.slice(0, 5).map((en) => {
+                        const label = en.displayName?.trim() || en.accountId;
+                        const officialUrl =
+                          en.profileUrl ||
+                          (game.id === 'deadlock'
+                            ? steamAccountIdToProfileUrl(en.accountId) || undefined
+                            : undefined);
+                        return (
+                          <div
+                            key={`enemy-${en.accountId}`}
+                            className="px-3.5 py-2 flex items-center justify-between gap-2 hover:bg-slate-500/5 transition-colors"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleLoadPlayer({
+                                  id: en.accountId,
+                                  displayName: label,
+                                  avatarUrl: en.avatarUrl,
+                                  region: game.id === 'lol' ? displayedProfile.region : undefined,
+                                  subtitle:
+                                    game.id === 'deadlock'
+                                      ? `Steam · ${en.accountId}`
+                                      : `Riot ID · ${displayedProfile.region}`,
+                                })
                               }
+                              title={`Abrir perfil de ${label} no Atlas`}
+                              className="flex-1 min-w-0 flex items-center justify-between gap-2 text-xs text-left group"
                             >
-                              {en.winRate.toFixed(0)}%
-                            </strong>
-                          </span>
-                        </button>
-                      ))}
+                              <span className="flex items-center gap-2 min-w-0">
+                                {en.avatarUrl ? (
+                                  <img
+                                    src={en.avatarUrl}
+                                    alt={label}
+                                    referrerPolicy="no-referrer"
+                                    className="h-5 w-5 rounded object-cover border border-[var(--theme-border)] shrink-0"
+                                  />
+                                ) : (
+                                  <span className="h-5 w-5 rounded surface-alt border flex items-center justify-center text-[9px] font-bold text-slate-500 shrink-0">
+                                    {label.slice(0, 2).toUpperCase()}
+                                  </span>
+                                )}
+                                <span className="font-medium text-slate-900 dark:text-slate-100 truncate group-hover:underline group-hover:text-[var(--game-accent)]">
+                                  {label}
+                                </span>
+                              </span>
+                              <span className="font-mono-tabular text-[11px] shrink-0">
+                                <span className="text-slate-500 dark:text-slate-400 mr-1.5">
+                                  {en.matches}j
+                                </span>
+                                <strong
+                                  className={
+                                    en.winRate >= 52
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : en.winRate < 48
+                                        ? 'text-rose-500'
+                                        : 'text-slate-800 dark:text-slate-200'
+                                  }
+                                >
+                                  {en.winRate.toFixed(0)}%
+                                </strong>
+                              </span>
+                            </button>
+                            {officialUrl && (
+                              <a
+                                href={officialUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={
+                                  game.id === 'deadlock'
+                                    ? `Abrir perfil oficial de ${label} na Steam`
+                                    : `Abrir perfil oficial de ${label} no OP.GG`
+                                }
+                                aria-label={
+                                  game.id === 'deadlock'
+                                    ? `Abrir perfil oficial de ${label} na Steam`
+                                    : `Abrir perfil oficial de ${label} no OP.GG`
+                                }
+                                className="p-1 rounded text-slate-400 hover:text-[var(--game-accent)] hover:bg-slate-500/10 transition-colors shrink-0"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" />
+                              </a>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </section>
@@ -1676,7 +1838,7 @@ export function PlayerProfileView({
                 ) : (
                   <MatchHistoryView
                     game={game}
-                    overrideMatches={displayedProfile.matches}
+                    overrideMatches={resolvedMatches}
                     catalogItems={liveCatalog?.items}
                     hideAccountHeader
                     activeProvider={activeProvider}
@@ -1686,6 +1848,8 @@ export function PlayerProfileView({
                     onOpenAccountModal={onOpenAccountModal}
                     onInspectHeroByName={onInspectHeroByName}
                     onInspectPlayer={handleInspectParticipantPlayer}
+                    onExpandMatch={handleExpandMatch}
+                    expandingMatchId={expandingMatchId}
                   />
                 )}
               </section>

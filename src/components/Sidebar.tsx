@@ -339,7 +339,7 @@ export function Sidebar({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                      {acc.identifier}
+                      {acc.displayName || acc.identifier}
                     </span>
                     <span className="text-[10px] font-mono-tabular text-emerald-600 dark:text-emerald-400 shrink-0">
                       {acc.winRate.toFixed(0)}%

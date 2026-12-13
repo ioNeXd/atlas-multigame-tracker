@@ -55,6 +55,7 @@ import {
   getRankEmblemUrl,
   getSupportedGamesSummary,
   inferLolChampionLanes,
+  isSyntheticSteamDisplayName,
   mapZScoreToTier,
   DEADLOCK_MAP_DIAMETER_METERS,
   normalizeDeadlockAccountId,
@@ -63,7 +64,9 @@ import {
   paginateItems,
   parseLolPlayerQuery,
   parseOpggSummonerHtml,
+  parseOpggV3GamesPayload,
   parsePatchBalanceChanges,
+  parseSteamCommunityProfileXml,
   selectBestSteamSearchHit,
   projectDeadlockObjectivePosition,
   projectDeadlockWorldCoords,
@@ -72,6 +75,7 @@ import {
   resolveHeroTips,
   resolveOfficialAbilityShape,
   resolveParticipantItem,
+  resolvePreferredDisplayName,
   steamAccountIdToProfileUrl,
   translateLolTierToPtBr,
 } from './analytics';
@@ -1040,9 +1044,9 @@ test('buildAccountScopedMatches updates Sequência recente when switching profil
   assert.ok(dlComp.recentForm.length > 0);
 });
 
-test('Atlas exposes semantic version v0.8.1 and modular i18n registry with 100% EN & PT-BR coverage', () => {
-  assert.equal(ATLAS_VERSION, '0.8.1');
-  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.1');
+test('Atlas exposes semantic version v0.8.2 and modular i18n registry with 100% EN & PT-BR coverage', () => {
+  assert.equal(ATLAS_VERSION, '0.8.2');
+  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.2');
 
   const codes = REGISTERED_LOCALES.map((l) => l.code);
   assert.ok(codes.includes('pt-BR'));
@@ -1269,7 +1273,8 @@ test('parseOpggSummonerHtml extracts authentic rank, LP, W/L, top champions, and
                 "image": "https://opgg-static.akamaized.net/meta/images/profile_icons/profileIcon4076.jpg",
                 "identifier": [
                   { "@type": "PropertyValue", "name": "region", "value": "br" },
-                  { "@type": "PropertyValue", "name": "tagline", "value": "last" }
+                  { "@type": "PropertyValue", "name": "tagline", "value": "last" },
+                  { "@type": "PropertyValue", "name": "puuid", "value": "puuid-frostty-123" }
                 ]
               },
               {
@@ -1311,6 +1316,7 @@ test('parseOpggSummonerHtml extracts authentic rank, LP, W/L, top champions, and
   const parsed = parseOpggSummonerHtml(sampleHtml, 'br', 'frostty', 'last');
   assert.ok(parsed);
   assert.equal(parsed.riotId, 'frostty#last');
+  assert.equal(parsed.puuid, 'puuid-frostty-123');
   assert.equal(parsed.riotRegion, 'BR1');
   assert.equal(parsed.profileUrl, 'https://op.gg/lol/summoners/br/frostty-last');
   assert.equal(parsed.rankLabel, 'Platina IV');
@@ -1399,6 +1405,196 @@ test('strict real-player mode never leaks hardcoded game.matches or unrelated li
   assert.equal(strictPopulated.lol?.[0].id, 'BR1_REAL_FROSTTY_1');
   assert.equal(strictPopulated.lol?.[0].playerCharacter, 'Draven');
 });
+
+test('Steam persona name resolution never lets synthetic IDs overwrite real Steam names and parses Steam XML', () => {
+  assert.equal(isSyntheticSteamDisplayName('795611887'), true);
+  assert.equal(isSyntheticSteamDisplayName('Steam #795611887'), true);
+  assert.equal(isSyntheticSteamDisplayName('Player_1887'), true);
+  assert.equal(isSyntheticSteamDisplayName('Jogador #795611887'), true);
+  assert.equal(isSyntheticSteamDisplayName('Shroud'), false);
+
+  assert.equal(resolvePreferredDisplayName('Shroud', 'Steam #795611887', '795611887'), 'Shroud');
+  assert.equal(resolvePreferredDisplayName(undefined, 'Shroud', '795611887'), 'Shroud');
+  assert.equal(resolvePreferredDisplayName('Player_1234', '153072540', '153072540'), 'Player_1234');
+  assert.equal(resolvePreferredDisplayName(undefined, 'Steam #153072540', '153072540'), 'Jogador #153072540');
+
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <profile>
+      <steamID64>76561198755877615</steamID64>
+      <steamID><![CDATA[Shroud]]></steamID>
+      <avatarFull><![CDATA[https://avatars.steamstatic.com/shroud_full.jpg]]></avatarFull>
+    </profile>`;
+  const parsedXml = parseSteamCommunityProfileXml(xml);
+  assert.ok(parsedXml);
+  assert.equal(parsedXml.personaname, 'Shroud');
+  assert.equal(parsedXml.avatarUrl, 'https://avatars.steamstatic.com/shroud_full.jpg');
+  assert.equal(parsedXml.profileUrl, 'https://steamcommunity.com/profiles/76561198755877615/');
+
+  // Cookie serialization preserves displayName alongside numeric Steam3 identifier
+  const profileWithDisplayName = normalizeCookieProfile({
+    version: 2,
+    themeMode: 'dark',
+    preferredApis: {},
+    activeProfileId: 'p1',
+    profiles: [
+      {
+        id: 'p1',
+        name: 'Shroud',
+        role: 'main',
+        createdAt: '2026-12-13T00:00:00Z',
+        linkedAccounts: [
+          {
+            id: 'acc-dl-1',
+            gameId: 'deadlock',
+            gameName: 'Deadlock',
+            identifier: '795611887',
+            displayName: 'Shroud',
+            platform: 'Steam',
+            region: 'NAmerica',
+            rankLabel: 'Eternus',
+            lpOrRating: 'Badge 11',
+            winRate: 56.4,
+            avgKda: 3.12,
+            recentMatchesCount: 30,
+            hoursPlayed30d: 18.5,
+            addedAt: '2026-12-13T00:00:00Z',
+          },
+        ],
+      },
+    ],
+  });
+  const encoded = serializeProfileCookie(profileWithDisplayName);
+  const decoded = parseProfileCookie(encoded);
+  assert.ok(decoded);
+  assert.equal(decoded.linkedAccounts[0].identifier, '795611887');
+  assert.equal(decoded.linkedAccounts[0].displayName, 'Shroud');
+});
+
+test('parseOpggV3GamesPayload extracts real LoL items, trinket, 10 participants, and frequent mates/enemies with pagination at 5/page', () => {
+  const heroes = [
+    { ...BUILTIN_GAMES.lol.tierList[0], id: 'draven', numericId: 119, name: 'Draven', assetKey: 'Draven', role: 'Atirador' },
+    { ...BUILTIN_GAMES.lol.tierList[4], id: 'thresh', numericId: 412, name: 'Thresh', assetKey: 'Thresh', role: 'Suporte' },
+    { ...BUILTIN_GAMES.lol.tierList[1], id: 'jinx', numericId: 222, name: 'Jinx', assetKey: 'Jinx', role: 'Atirador' },
+  ];
+  const catalogItems = [
+    { id: '3031', name: 'Gume do Infinito', cost: 3600, category: 'Crítico', iconUrl: 'https://ddragon.leagueoflegends.com/cdn/16.24.1/img/item/3031.png', summary: 'Dano Crítico', tags: [] },
+    { id: '3006', name: 'Grevas do Berserker', cost: 1100, category: 'Botas', iconUrl: 'https://ddragon.leagueoflegends.com/cdn/16.24.1/img/item/3006.png', summary: 'Vel. Ataque', tags: [] },
+    { id: '3340', name: 'Sentinela Invisível', cost: 0, category: 'Visão', iconUrl: 'https://ddragon.leagueoflegends.com/cdn/16.24.1/img/item/3340.png', summary: 'Sentinela', tags: [] },
+  ];
+
+  const rawGames = Array.from({ length: 30 }, (_, i) => ({
+    id: `BR1_GAME_${i + 1}`,
+    created_at: new Date(Date.now() - i * 3600_000).toISOString(),
+    game_length_second: 1800,
+    game_type: 'SOLORANKED',
+    participants: [
+      {
+        summoner: { game_name: 'frostty', tagline: 'last', puuid: 'puuid-frostty' },
+        team_key: 'BLUE',
+        champion_id: 119,
+        position: 'ADC',
+        items: [3031, 3006, 0, 0, 0, 0],
+        trinket_item: 3340,
+        stats: {
+          result: i % 2 === 0 ? 'WIN' : 'LOSE',
+          kill: 10,
+          death: 3,
+          assist: 7,
+          minion_kill: 210,
+          neutral_minion_kill: 12,
+          gold_earned: 14200,
+          total_damage_dealt_to_champions: 28500,
+          physical_damage_dealt_to_champions: 26000,
+          magic_damage_dealt_player: 1000,
+          total_damage_taken: 16200,
+          total_heal: 4100,
+          damage_dealt_to_objectives: 12000,
+          vision_score: 26,
+        },
+      },
+      {
+        summoner: { game_name: 'DuoPartner', tagline: 'BR1', puuid: 'puuid-duo' },
+        team_key: 'BLUE',
+        champion_id: 412,
+        position: 'SUPPORT',
+        items: [3006],
+        trinket_item: 3340,
+        stats: {
+          result: i % 2 === 0 ? 'WIN' : 'LOSE',
+          kill: 1,
+          death: 4,
+          assist: 19,
+          minion_kill: 32,
+          gold_earned: 8900,
+          total_damage_dealt_to_champions: 7400,
+          total_damage_taken: 18900,
+          total_heal: 3200,
+          vision_score: 68,
+        },
+      },
+      {
+        summoner: { game_name: 'RivalADC', tagline: 'BR1', puuid: 'puuid-rival' },
+        team_key: 'RED',
+        champion_id: 222,
+        position: 'ADC',
+        items: [3031],
+        trinket_item: 3340,
+        stats: {
+          result: i % 2 === 0 ? 'LOSE' : 'WIN',
+          kill: 6,
+          death: 8,
+          assist: 4,
+          minion_kill: 195,
+          gold_earned: 11200,
+          total_damage_dealt_to_champions: 21100,
+          total_damage_taken: 15400,
+          total_heal: 2100,
+          vision_score: 20,
+        },
+      },
+    ],
+  }));
+
+  const parsed = parseOpggV3GamesPayload(rawGames, {
+    targetPuuid: 'puuid-frostty',
+    targetRiotId: 'frostty#last',
+    opggRegion: 'br',
+    riotRegion: 'BR1',
+    patch: '26.24',
+    ddragonVersion: '16.24.1',
+    heroes,
+    catalogItems,
+  });
+
+  assert.equal(parsed.matches.length, 30);
+  const first = parsed.matches[0];
+  const me = first.participants.find((p) => p.isCurrentUser);
+  assert.ok(me);
+  assert.equal(me.playerName, 'frostty#last');
+  assert.equal(me.items.length, 2);
+  assert.equal(me.items[0].officialId, '3031');
+  assert.equal(me.items[0].name, 'Gume do Infinito');
+  assert.equal(me.trinket?.officialId, '3340');
+
+  assert.equal(parsed.frequentMates[0].displayName, 'DuoPartner#BR1');
+  assert.equal(parsed.frequentMates[0].matches, 30);
+  assert.equal(parsed.frequentMates[0].profileUrl, 'https://op.gg/lol/summoners/br/DuoPartner-BR1');
+
+  assert.equal(parsed.frequentEnemies[0].displayName, 'RivalADC#BR1');
+  assert.equal(parsed.frequentEnemies[0].profileUrl, 'https://op.gg/lol/summoners/br/RivalADC-BR1');
+
+  // 30 matches paginated at 5 per page -> 6 clean pages
+  const p1 = paginateItems(parsed.matches, 1, 5);
+  const p6 = paginateItems(parsed.matches, 6, 5);
+  assert.equal(p1.totalPages, 6);
+  assert.equal(p1.items.length, 5);
+  assert.equal(p1.startIndex, 0);
+  assert.equal(p1.endIndex, 5);
+  assert.equal(p6.items.length, 5);
+  assert.equal(p6.startIndex, 25);
+  assert.equal(p6.endIndex, 30);
+});
+
 
 
 
