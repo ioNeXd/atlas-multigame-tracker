@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useState } from 'react';
 import {
   Clock,
   Crosshair,
@@ -55,7 +55,7 @@ const DEADLOCK_HERO_PALETTES: Record<string, { bg: string; accent: string; initi
   hornet: { bg: '#181E34', accent: '#818CF8', initials: 'VN' },
 };
 
-export function HeroPortrait({
+export const HeroPortrait = memo(function HeroPortrait({
   gameId,
   assetKey,
   name,
@@ -70,11 +70,8 @@ export function HeroPortrait({
       ? `https://ddragon.leagueoflegends.com/cdn/${ddragonVersion}/img/champion/${assetKey}.png`
       : '');
 
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [resolvedUrl]);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const failed = Boolean(resolvedUrl) && failedUrl === resolvedUrl;
 
   const dlStyle = DEADLOCK_HERO_PALETTES[assetKey.toLowerCase()];
   const initials =
@@ -100,8 +97,9 @@ export function HeroPortrait({
           alt={`Retrato oficial de ${name}`}
           title={name}
           loading="lazy"
+          decoding="async"
           referrerPolicy="no-referrer"
-          onError={() => setFailed(true)}
+          onError={() => setFailedUrl(resolvedUrl)}
           className="h-full w-full object-cover object-top"
         />
       </div>
@@ -127,7 +125,7 @@ export function HeroPortrait({
       <span>{initials}</span>
     </div>
   );
-}
+});
 
 interface ItemIconSlotProps {
   gameId: string;
@@ -162,7 +160,7 @@ function DeadlockCategoryGlyph({ category, color }: { category?: ItemCategory; c
   return <Crosshair className={cls} style={{ color }} />;
 }
 
-export function ItemIconSlot({
+export const ItemIconSlot = memo(function ItemIconSlot({
   gameId,
   item,
   catalogItem,
@@ -177,11 +175,8 @@ export function ItemIconSlot({
       ? `https://ddragon.leagueoflegends.com/cdn/${ddragonVersion}/img/item/${item.officialId}.png`
       : '');
 
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [imgUrl]);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const failed = Boolean(imgUrl) && failedUrl === imgUrl;
 
   if (!item) {
     return (
@@ -218,8 +213,9 @@ export function ItemIconSlot({
             src={imgUrl}
             alt={item.name}
             loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
-            onError={() => setFailed(true)}
+            onError={() => setFailedUrl(imgUrl)}
             className="h-full w-full object-cover"
           />
         ) : (
@@ -243,8 +239,9 @@ export function ItemIconSlot({
                 src={imgUrl}
                 alt={item.name}
                 loading="lazy"
+                decoding="async"
                 referrerPolicy="no-referrer"
-                onError={() => setFailed(true)}
+                onError={() => setFailedUrl(imgUrl)}
                 className="h-full w-full object-cover"
               />
             ) : (
@@ -268,14 +265,14 @@ export function ItemIconSlot({
   }
 
   return slotNode;
-}
+});
 
 /**
  * Renders the authentic game-native item build strip:
  * - LoL: 6 slots + circular Trinket
  * - Deadlock: 10 purchased item slots (compact 5x2 grid so all 10 icons fit cleanly without overflow!)
  */
-export function ItemBuildRow({
+export const ItemBuildRow = memo(function ItemBuildRow({
   gameId,
   items,
   trinket,
@@ -346,12 +343,12 @@ export function ItemBuildRow({
       )}
     </div>
   );
-}
+});
 
 /**
  * Official Rank Crest Emblem for League of Legends (CommunityDragon) & Deadlock (Valve API).
  */
-export function RankEmblem({
+export const RankEmblem = memo(function RankEmblem({
   gameId,
   rankLabel,
   rankImageUrl,
@@ -365,11 +362,8 @@ export function RankEmblem({
   size?: 'xs' | 'sm' | 'md' | 'lg';
 }) {
   const url = getRankEmblemUrl(gameId, rankLabel, rankImageUrl ?? explicitUrl);
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [url]);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const failed = Boolean(url) && failedUrl === url;
 
   const dim =
     size === 'lg'
@@ -393,7 +387,8 @@ export function RankEmblem({
           alt={`Brasão oficial de ${rankLabel ?? 'Patente'}`}
           referrerPolicy="no-referrer"
           loading="lazy"
-          onError={() => setFailed(true)}
+          decoding="async"
+          onError={() => setFailedUrl(url)}
           className="h-full w-full object-contain drop-shadow-sm"
         />
       </div>
@@ -411,12 +406,12 @@ export function RankEmblem({
       {(rankLabel || 'RN').slice(0, 2).toUpperCase()}
     </div>
   );
-}
+});
 
 /**
  * Renders the game's official stat/attribute icon (Valve p.icon URL when present, or semantic color-coded icon).
  */
-export function AttributeIcon({
+export const AttributeIcon = memo(function AttributeIcon({
   label,
   iconUrl,
   size,
@@ -427,10 +422,8 @@ export function AttributeIcon({
   size?: 'xs' | 'sm' | 'md';
   className?: string;
 }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    setFailed(false);
-  }, [iconUrl]);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const failed = Boolean(iconUrl) && failedUrl === iconUrl;
 
   const resolvedClassName =
     className ??
@@ -444,7 +437,8 @@ export function AttributeIcon({
         aria-hidden="true"
         referrerPolicy="no-referrer"
         loading="lazy"
-        onError={() => setFailed(true)}
+        decoding="async"
+        onError={() => setFailedUrl(iconUrl)}
         className={`${resolvedClassName} shrink-0 object-contain opacity-90`}
       />
     );
@@ -476,5 +470,5 @@ export function AttributeIcon({
     return <Crosshair className={`${resolvedClassName} shrink-0 text-orange-400`} aria-hidden="true" />;
   }
   return <Swords className={`${resolvedClassName} shrink-0 text-orange-400`} aria-hidden="true" />;
-}
+});
 

@@ -9,6 +9,7 @@ import type {
   PlayerProfileData,
   PlayerSearchHit,
 } from './types';
+import { coalesceInFlight, createBoundedTtlCache } from './analytics';
 import {
   isJsonContentType,
   resolveApiEndpointUrl,
@@ -1120,61 +1121,91 @@ async function fetchBackendJson<T>(apiPath: string): Promise<T | null> {
   return null;
 }
 
+// Bounded client-side LRU+TTL caches & single-flight coalescing for instant navigation with zero duplicate fetches
+const catalogClientCache = createBoundedTtlCache<LiveGameCatalog>(16);
+const heroDetailClientCache = createBoundedTtlCache<LiveHeroDetail>(120);
+const liveSyncClientCache = createBoundedTtlCache<LiveSyncResult>(16);
+const leaderboardClientCache = createBoundedTtlCache<{
+  region: string;
+  entries: LeaderboardEntryInfo[];
+}>(32);
+const searchClientCache = createBoundedTtlCache<PlayerSearchHit[]>(80);
+const deadlockMatchClientCache = createBoundedTtlCache<DeadlockMatchDetailResponse>(120);
+
+const catalogInFlight = new Map<string, Promise<LiveGameCatalog | null>>();
+const heroDetailInFlight = new Map<string, Promise<LiveHeroDetail | null>>();
+const liveSyncInFlight = new Map<string, Promise<LiveSyncResult>>();
+const leaderboardInFlight = new Map<
+  string,
+  Promise<{ region: string; entries: LeaderboardEntryInfo[] } | null>
+>();
+const deadlockMatchInFlight = new Map<string, Promise<DeadlockMatchDetailResponse | null>>();
+
 export async function syncLiveGameMetadata(
   adapter: GameAdapter,
   providerId: string
 ): Promise<LiveSyncResult> {
-  if (adapter.liveApiRoute) {
-    const data = await fetchBackendJson<Record<string, unknown>>(
-      `${adapter.liveApiRoute}?provider=${encodeURIComponent(providerId)}`
-    );
-    if (data) {
-      return {
-        gameId: adapter.id,
-        provider: providerId,
-        sourceMode: data.sourceMode === 'live' ? 'live' : 'snapshot',
-        patch: String(data.patch || adapter.patch),
-        fullVersion: String(data.fullVersion || adapter.patch),
-        entityCount: Number(data.entityCount ?? adapter.tierList.length),
-        endpoint: String(data.endpoint || 'API Oficial'),
-        heroBannerUrl: typeof data.heroBannerUrl === 'string' ? data.heroBannerUrl : undefined,
-        officialNews: Array.isArray(data.officialNews)
-          ? (data.officialNews as LiveSyncResult['officialNews'])
-          : undefined,
-        syncedAt: String(data.syncedAt || new Date().toISOString()),
-        fromCache: Boolean(data.fromCache),
-      };
-    }
+  const cacheKey = `${adapter.id}:${providerId}`;
+  const cached = liveSyncClientCache.get(cacheKey);
+  if (cached) {
+    return { ...cached, fromCache: true };
   }
 
-  // 100% static browser mode: run the isomorphic CORS-safe API engine directly
-  try {
-    const engine = await loadStaticEngine();
-    if (adapter.id === 'lol') {
-      return await engine.getLolLiveSync(providerId);
+  return coalesceInFlight(liveSyncInFlight, cacheKey, async () => {
+    if (adapter.liveApiRoute) {
+      const data = await fetchBackendJson<Record<string, unknown>>(
+        `${adapter.liveApiRoute}?provider=${encodeURIComponent(providerId)}`
+      );
+      if (data) {
+        const res: LiveSyncResult = {
+          gameId: adapter.id,
+          provider: providerId,
+          sourceMode: data.sourceMode === 'live' ? 'live' : 'snapshot',
+          patch: String(data.patch || adapter.patch),
+          fullVersion: String(data.fullVersion || adapter.patch),
+          entityCount: Number(data.entityCount ?? adapter.tierList.length),
+          endpoint: String(data.endpoint || 'API Oficial'),
+          heroBannerUrl: typeof data.heroBannerUrl === 'string' ? data.heroBannerUrl : undefined,
+          officialNews: Array.isArray(data.officialNews)
+            ? (data.officialNews as LiveSyncResult['officialNews'])
+            : undefined,
+          syncedAt: String(data.syncedAt || new Date().toISOString()),
+          fromCache: Boolean(data.fromCache),
+        };
+        liveSyncClientCache.set(cacheKey, res, 5 * 60 * 1000);
+        return res;
+      }
     }
-    if (adapter.id === 'deadlock') {
-      return await engine.getDeadlockLiveSync(providerId);
-    }
-  } catch {
-    // Final snapshot fallback below
-  }
 
-  return {
-    gameId: adapter.id,
-    provider: providerId,
-    sourceMode: 'snapshot',
-    patch: adapter.patch,
-    fullVersion: adapter.ddragonVersion ?? adapter.patch,
-    entityCount: adapter.tierList.length,
-    endpoint: 'Cache estático otimizado',
-    syncedAt: new Date().toISOString(),
-  };
+    // 100% static browser mode: run the isomorphic CORS-safe API engine directly
+    try {
+      const engine = await loadStaticEngine();
+      if (adapter.id === 'lol') {
+        const res = await engine.getLolLiveSync(providerId);
+        liveSyncClientCache.set(cacheKey, res, 5 * 60 * 1000);
+        return res;
+      }
+      if (adapter.id === 'deadlock') {
+        const res = await engine.getDeadlockLiveSync(providerId);
+        liveSyncClientCache.set(cacheKey, res, 5 * 60 * 1000);
+        return res;
+      }
+    } catch {
+      // Final snapshot fallback below
+    }
+
+    return {
+      gameId: adapter.id,
+      provider: providerId,
+      sourceMode: 'snapshot',
+      patch: adapter.patch,
+      fullVersion: adapter.ddragonVersion ?? adapter.patch,
+      entityCount: adapter.tierList.length,
+      endpoint: 'Cache estático otimizado',
+      syncedAt: new Date().toISOString(),
+    };
+  });
 }
-
-// Client-side in-memory caches for instant navigation across tabs & hero pages
-const catalogClientCache = new Map<string, { expiresAt: number; value: LiveGameCatalog }>();
-const heroDetailClientCache = new Map<string, { expiresAt: number; value: LiveHeroDetail }>();
 
 export async function fetchLiveGameCatalog(
   gameId: string,
@@ -1184,50 +1215,48 @@ export async function fetchLiveGameCatalog(
   const effectiveProvider =
     providerId || (gameId === 'lol' ? 'riot_ddragon' : 'deadlock_api');
   const cacheKey = `${gameId}:${effectiveProvider}`;
-  const now = Date.now();
   if (!forceRefresh) {
     const cached = catalogClientCache.get(cacheKey);
-    if (cached && cached.expiresAt > now) {
-      return cached.value;
+    if (cached) {
+      return cached;
     }
+  } else {
+    catalogClientCache.delete(cacheKey);
   }
 
-  const qs = new URLSearchParams();
-  if (forceRefresh) qs.set('refresh', '1');
-  if (effectiveProvider) qs.set('provider', effectiveProvider);
-  const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
+  const flightKey = forceRefresh ? `${cacheKey}:refresh` : cacheKey;
+  return coalesceInFlight(catalogInFlight, flightKey, async () => {
+    const qs = new URLSearchParams();
+    if (forceRefresh) qs.set('refresh', '1');
+    if (effectiveProvider) qs.set('provider', effectiveProvider);
+    const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
 
-  const backendData = await fetchBackendJson<LiveGameCatalog>(
-    `/api/games/${encodeURIComponent(gameId)}/catalog${querySuffix}`
-  );
-  if (backendData) {
-    catalogClientCache.set(cacheKey, {
-      expiresAt: now + 5 * 60 * 1000,
-      value: backendData,
-    });
-    return backendData;
-  }
-
-  try {
-    const engine = await loadStaticEngine();
-    const staticData =
-      gameId === 'lol'
-        ? await engine.getLolCatalog(forceRefresh, effectiveProvider)
-        : gameId === 'deadlock'
-          ? await engine.getDeadlockCatalog(forceRefresh, effectiveProvider)
-          : null;
-    if (staticData) {
-      catalogClientCache.set(cacheKey, {
-        expiresAt: now + 5 * 60 * 1000,
-        value: staticData,
-      });
-      return staticData;
+    const backendData = await fetchBackendJson<LiveGameCatalog>(
+      `/api/games/${encodeURIComponent(gameId)}/catalog${querySuffix}`
+    );
+    if (backendData) {
+      catalogClientCache.set(cacheKey, backendData, 5 * 60 * 1000);
+      return backendData;
     }
-  } catch {
-    // Graceful fallback handled by caller
-  }
 
-  return null;
+    try {
+      const engine = await loadStaticEngine();
+      const staticData =
+        gameId === 'lol'
+          ? await engine.getLolCatalog(forceRefresh, effectiveProvider)
+          : gameId === 'deadlock'
+            ? await engine.getDeadlockCatalog(forceRefresh, effectiveProvider)
+            : null;
+      if (staticData) {
+        catalogClientCache.set(cacheKey, staticData, 5 * 60 * 1000);
+        return staticData;
+      }
+    } catch {
+      // Graceful fallback handled by caller
+    }
+
+    return null;
+  });
 }
 
 export async function fetchLiveHeroDetail(
@@ -1235,43 +1264,38 @@ export async function fetchLiveHeroDetail(
   heroKeyOrId: string
 ): Promise<LiveHeroDetail | null> {
   const key = `${gameId}:${heroKeyOrId.toLowerCase()}`;
-  const now = Date.now();
   const cached = heroDetailClientCache.get(key);
-  if (cached && cached.expiresAt > now) {
-    return cached.value;
+  if (cached) {
+    return cached;
   }
 
-  const backendData = await fetchBackendJson<LiveHeroDetail>(
-    `/api/games/${encodeURIComponent(gameId)}/hero/${encodeURIComponent(heroKeyOrId)}`
-  );
-  if (backendData) {
-    heroDetailClientCache.set(key, {
-      expiresAt: now + 10 * 60 * 1000,
-      value: backendData,
-    });
-    return backendData;
-  }
-
-  try {
-    const engine = await loadStaticEngine();
-    const staticData =
-      gameId === 'lol'
-        ? await engine.getLolHeroDetail(heroKeyOrId)
-        : gameId === 'deadlock'
-          ? await engine.getDeadlockHeroDetail(heroKeyOrId)
-          : null;
-    if (staticData) {
-      heroDetailClientCache.set(key, {
-        expiresAt: now + 10 * 60 * 1000,
-        value: staticData,
-      });
-      return staticData;
+  return coalesceInFlight(heroDetailInFlight, key, async () => {
+    const backendData = await fetchBackendJson<LiveHeroDetail>(
+      `/api/games/${encodeURIComponent(gameId)}/hero/${encodeURIComponent(heroKeyOrId)}`
+    );
+    if (backendData) {
+      heroDetailClientCache.set(key, backendData, 10 * 60 * 1000);
+      return backendData;
     }
-  } catch {
-    // Fallback handled gracefully by HeroDetailView
-  }
 
-  return null;
+    try {
+      const engine = await loadStaticEngine();
+      const staticData =
+        gameId === 'lol'
+          ? await engine.getLolHeroDetail(heroKeyOrId)
+          : gameId === 'deadlock'
+            ? await engine.getDeadlockHeroDetail(heroKeyOrId)
+            : null;
+      if (staticData) {
+        heroDetailClientCache.set(key, staticData, 10 * 60 * 1000);
+        return staticData;
+      }
+    } catch {
+      // Fallback handled gracefully by HeroDetailView
+    }
+
+    return null;
+  });
 }
 
 export async function searchGamePlayers(
@@ -1282,6 +1306,12 @@ export async function searchGamePlayers(
   const clean = query.trim();
   if (clean.length < 2) return [];
 
+  const searchCacheKey = `${gameId}:${(region || 'auto').toLowerCase()}:${clean.toLowerCase()}`;
+  const cached = searchClientCache.get(searchCacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const qs = new URLSearchParams({ q: clean });
   if (region && region.toLowerCase() !== 'auto') {
     qs.set('region', region);
@@ -1291,16 +1321,28 @@ export async function searchGamePlayers(
     `/api/games/${encodeURIComponent(gameId)}/player-search?${qs.toString()}`
   );
   if (backendData) {
-    return backendData.results ?? [];
+    const results = backendData.results ?? [];
+    if (results.length > 0) {
+      searchClientCache.set(searchCacheKey, results, 2 * 60 * 1000);
+    }
+    return results;
   }
 
   try {
     const engine = await loadStaticEngine();
     if (gameId === 'lol') {
-      return await engine.searchLolPlayers(clean, region);
+      const results = await engine.searchLolPlayers(clean, region);
+      if (results.length > 0) {
+        searchClientCache.set(searchCacheKey, results, 2 * 60 * 1000);
+      }
+      return results;
     }
     if (gameId === 'deadlock') {
-      return await engine.searchDeadlockPlayers(clean);
+      const results = await engine.searchDeadlockPlayers(clean);
+      if (results.length > 0) {
+        searchClientCache.set(searchCacheKey, results, 2 * 60 * 1000);
+      }
+      return results;
     }
   } catch {
     // Graceful fallback handled by caller
@@ -1427,27 +1469,40 @@ export async function fetchDeadlockMatchDetails(
   matchId: number | string,
   accountId?: string
 ): Promise<DeadlockMatchDetailResponse | null> {
-  const qs = new URLSearchParams();
-  if (accountId) qs.set('accountId', accountId);
-  const suffix = qs.toString() ? `?${qs.toString()}` : '';
-
-  const backendData = await fetchBackendJson<DeadlockMatchDetailResponse>(
-    `/api/games/deadlock/match/${encodeURIComponent(String(matchId))}${suffix}`
-  );
-  if (backendData) {
-    return backendData;
+  const cacheKey = `${matchId}:${accountId || ''}`;
+  const cached = deadlockMatchClientCache.get(cacheKey);
+  if (cached) {
+    return cached;
   }
 
-  if (backendState === 'available') {
-    return null;
-  }
+  return coalesceInFlight(deadlockMatchInFlight, cacheKey, async () => {
+    const qs = new URLSearchParams();
+    if (accountId) qs.set('accountId', accountId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
 
-  try {
-    const engine = await loadStaticEngine();
-    return await engine.getDeadlockMatchDetails(matchId, accountId);
-  } catch {
-    return null;
-  }
+    const backendData = await fetchBackendJson<DeadlockMatchDetailResponse>(
+      `/api/games/deadlock/match/${encodeURIComponent(String(matchId))}${suffix}`
+    );
+    if (backendData) {
+      deadlockMatchClientCache.set(cacheKey, backendData, 15 * 60 * 1000);
+      return backendData;
+    }
+
+    if (backendState === 'available') {
+      return null;
+    }
+
+    try {
+      const engine = await loadStaticEngine();
+      const staticData = await engine.getDeadlockMatchDetails(matchId, accountId);
+      if (staticData) {
+        deadlockMatchClientCache.set(cacheKey, staticData, 15 * 60 * 1000);
+      }
+      return staticData;
+    } catch {
+      return null;
+    }
+  });
 }
 
 export async function fetchDeadlockMatchesBatch(
@@ -1463,25 +1518,48 @@ export async function fetchDeadlockMatchesBatch(
   ).slice(0, 6);
   if (cleanIds.length === 0) return {};
 
-  const qs = new URLSearchParams({ ids: cleanIds.join(',') });
+  const resolved: Record<string, DeadlockMatchDetailResponse> = {};
+  const missingIds: string[] = [];
+  for (const id of cleanIds) {
+    const hit = deadlockMatchClientCache.get(`${id}:${accountId || ''}`);
+    if (hit) {
+      resolved[id] = hit;
+    } else {
+      missingIds.push(id);
+    }
+  }
+  if (missingIds.length === 0) {
+    return resolved;
+  }
+
+  const qs = new URLSearchParams({ ids: missingIds.join(',') });
   if (accountId) qs.set('accountId', accountId);
 
   const backendData = await fetchBackendJson<{
     matches?: Record<string, DeadlockMatchDetailResponse>;
   }>(`/api/games/deadlock/matches-batch?${qs.toString()}`);
   if (backendData?.matches) {
-    return backendData.matches;
+    for (const [id, detail] of Object.entries(backendData.matches)) {
+      deadlockMatchClientCache.set(`${id}:${accountId || ''}`, detail, 15 * 60 * 1000);
+      resolved[id] = detail;
+    }
+    return resolved;
   }
 
   if (backendState === 'available') {
-    return {};
+    return resolved;
   }
 
   try {
     const engine = await loadStaticEngine();
-    return await engine.getDeadlockMatchesBatch(cleanIds, accountId);
+    const fetched = await engine.getDeadlockMatchesBatch(missingIds, accountId);
+    for (const [id, detail] of Object.entries(fetched)) {
+      deadlockMatchClientCache.set(`${id}:${accountId || ''}`, detail, 15 * 60 * 1000);
+      resolved[id] = detail;
+    }
+    return resolved;
   } catch {
-    return {};
+    return resolved;
   }
 }
 
@@ -1495,25 +1573,38 @@ export async function fetchGameLeaderboard(
   gameId: string,
   region: string
 ): Promise<{ region: string; entries: LeaderboardEntryInfo[] } | null> {
-  const backendData = await fetchBackendJson<{ region: string; entries: LeaderboardEntryInfo[] }>(
-    `/api/games/${encodeURIComponent(gameId)}/leaderboard/${encodeURIComponent(region)}`
-  );
-  if (backendData) {
-    return backendData;
+  const cacheKey = `${gameId}:${region.toLowerCase()}`;
+  const cached = leaderboardClientCache.get(cacheKey);
+  if (cached) {
+    return cached;
   }
 
-  try {
-    const engine = await loadStaticEngine();
-    if (gameId === 'lol') {
-      return await engine.getLolLeaderboard(region);
+  return coalesceInFlight(leaderboardInFlight, cacheKey, async () => {
+    const backendData = await fetchBackendJson<{ region: string; entries: LeaderboardEntryInfo[] }>(
+      `/api/games/${encodeURIComponent(gameId)}/leaderboard/${encodeURIComponent(region)}`
+    );
+    if (backendData) {
+      leaderboardClientCache.set(cacheKey, backendData, 5 * 60 * 1000);
+      return backendData;
     }
-    if (gameId === 'deadlock') {
-      return await engine.getDeadlockLeaderboard(region);
+
+    try {
+      const engine = await loadStaticEngine();
+      const staticData =
+        gameId === 'lol'
+          ? await engine.getLolLeaderboard(region)
+          : gameId === 'deadlock'
+            ? await engine.getDeadlockLeaderboard(region)
+            : null;
+      if (staticData) {
+        leaderboardClientCache.set(cacheKey, staticData, 5 * 60 * 1000);
+        return staticData;
+      }
+    } catch {
+      // Graceful fallback
     }
-  } catch {
-    // Graceful fallback
-  }
-  return null;
+    return null;
+  });
 }
 
 

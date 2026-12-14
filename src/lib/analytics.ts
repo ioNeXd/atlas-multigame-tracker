@@ -4834,6 +4834,81 @@ export function parseOpggChampionMetaDetail(
   return { builds, counters, positionLabel };
 }
 
+export interface BoundedTtlCache<T> {
+  get(key: string, nowMs?: number): T | undefined;
+  set(key: string, value: T, ttlMs: number, nowMs?: number): void;
+  delete(key: string): boolean;
+  clear(): void;
+  size(): number;
+}
+
+/**
+ * Bounded LRU + TTL cache so long-running browser or Node server sessions
+ * never grow unbounded in memory while still serving hot reads in O(1).
+ */
+export function createBoundedTtlCache<T>(maxEntries = 200): BoundedTtlCache<T> {
+  const limit = Math.max(1, Math.floor(maxEntries));
+  const store = new Map<string, { value: T; expiresAt: number }>();
+
+  return {
+    get(key: string, nowMs = Date.now()): T | undefined {
+      const entry = store.get(key);
+      if (!entry) return undefined;
+      if (nowMs > entry.expiresAt) {
+        store.delete(key);
+        return undefined;
+      }
+      store.delete(key);
+      store.set(key, entry);
+      return entry.value;
+    },
+    set(key: string, value: T, ttlMs: number, nowMs = Date.now()): void {
+      if (store.has(key)) {
+        store.delete(key);
+      } else if (store.size >= limit) {
+        const oldestKey = store.keys().next().value;
+        if (oldestKey !== undefined) {
+          store.delete(oldestKey);
+        }
+      }
+      store.set(key, { value, expiresAt: nowMs + Math.max(0, ttlMs) });
+    },
+    delete(key: string): boolean {
+      return store.delete(key);
+    },
+    clear(): void {
+      store.clear();
+    },
+    size(): number {
+      return store.size;
+    },
+  };
+}
+
+/**
+ * Deduplicates concurrent async operations sharing the same key (single-flight).
+ * Always cleans up the registry slot when the promise settles (resolve or reject).
+ */
+export function coalesceInFlight<T>(
+  inFlightMap: Map<string, Promise<T>>,
+  key: string,
+  factory: () => Promise<T>
+): Promise<T> {
+  const existing = inFlightMap.get(key);
+  if (existing) {
+    return existing;
+  }
+  const promise = Promise.resolve()
+    .then(factory)
+    .finally(() => {
+      if (inFlightMap.get(key) === promise) {
+        inFlightMap.delete(key);
+      }
+    });
+  inFlightMap.set(key, promise);
+  return promise;
+}
+
 
 
 

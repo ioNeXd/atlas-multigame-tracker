@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { Check, Clock, Database, RefreshCw } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
 import { rankApiProviders } from '../lib/analytics';
@@ -11,19 +11,50 @@ import type {
   PlayerProfileData,
   TierEntry,
 } from '../lib/types';
-import { DraftSimulatorView } from './DraftSimulatorView';
-import { HeroDetailView } from './HeroDetailView';
-import { ItemsCatalogView } from './ItemsCatalogView';
-import { PatchNotesView } from './PatchNotesView';
-import { PlayerProfileView } from './PlayerProfileView';
-import { RankingLiveView } from './RankingLiveView';
-import { TacticalMapView } from './TacticalMapView';
-import { TierListView } from './TierListView';
 
 type GameSubTab = 'profile' | 'tierlist' | 'ranking' | 'items' | 'draft' | 'map' | 'patches';
 
+const subViewLoaders = {
+  profile: () => import('./PlayerProfileView').then((m) => ({ default: m.PlayerProfileView })),
+  tierlist: () => import('./TierListView').then((m) => ({ default: m.TierListView })),
+  ranking: () => import('./RankingLiveView').then((m) => ({ default: m.RankingLiveView })),
+  items: () => import('./ItemsCatalogView').then((m) => ({ default: m.ItemsCatalogView })),
+  draft: () => import('./DraftSimulatorView').then((m) => ({ default: m.DraftSimulatorView })),
+  map: () => import('./TacticalMapView').then((m) => ({ default: m.TacticalMapView })),
+  patches: () => import('./PatchNotesView').then((m) => ({ default: m.PatchNotesView })),
+  heroDetail: () => import('./HeroDetailView').then((m) => ({ default: m.HeroDetailView })),
+};
+
+const PlayerProfileView = lazy(subViewLoaders.profile);
+const TierListView = lazy(subViewLoaders.tierlist);
+const RankingLiveView = lazy(subViewLoaders.ranking);
+const ItemsCatalogView = lazy(subViewLoaders.items);
+const DraftSimulatorView = lazy(subViewLoaders.draft);
+const TacticalMapView = lazy(subViewLoaders.map);
+const PatchNotesView = lazy(subViewLoaders.patches);
+const HeroDetailView = lazy(subViewLoaders.heroDetail);
+
+function SubViewFallback() {
+  return (
+    <div
+      className="min-h-[300px] flex items-center justify-center rounded-xl border surface-card"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="flex items-center gap-2.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+        <span
+          className="h-4 w-4 rounded-full border-2 border-t-transparent animate-spin"
+          style={{ borderColor: 'var(--game-accent)', borderTopColor: 'transparent' }}
+        />
+        <span>Carregando visualização...</span>
+      </div>
+    </div>
+  );
+}
+
 interface GameHubProps {
   game: GameAdapter;
+  initialCatalog?: LiveGameCatalog | null;
   preferredApiId: string | undefined;
   onChangePreferredApi: (gameId: string, providerId: string) => void;
   linkedAccounts: LinkedAccount[];
@@ -59,6 +90,7 @@ function formatApiTimestamp(isoString?: string): string {
 
 export function GameHub({
   game,
+  initialCatalog,
   preferredApiId,
   onChangePreferredApi,
   linkedAccounts,
@@ -82,9 +114,13 @@ export function GameHub({
   const selectedHero =
     selectedHeroState && selectedHeroState.gameId === game.id ? selectedHeroState.hero : null;
   const [liveSync, setLiveSync] = useState<LiveSyncResult | null>(null);
-  const [liveCatalog, setLiveCatalog] = useState<LiveGameCatalog | null>(null);
+  const [liveCatalog, setLiveCatalog] = useState<LiveGameCatalog | null>(
+    () => (initialCatalog?.gameId === game.id ? initialCatalog : null)
+  );
   const [syncing, setSyncing] = useState(false);
-  const [lastSyncedIso, setLastSyncedIso] = useState<string>(() => new Date().toISOString());
+  const [lastSyncedIso, setLastSyncedIso] = useState<string>(
+    () => initialCatalog?.syncedAt || new Date().toISOString()
+  );
   const [logoFailed, setLogoFailed] = useState(false);
   const [externalInspectTarget, setExternalInspectTarget] = useState<{
     id: string;
@@ -107,6 +143,10 @@ export function GameHub({
     setActiveTab('profile');
     setLogoFailed(false);
     setExternalInspectTarget(initialInspectTarget ?? null);
+    if (initialCatalog?.gameId === game.id) {
+      setLiveCatalog(initialCatalog);
+      if (initialCatalog.syncedAt) setLastSyncedIso(initialCatalog.syncedAt);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [game.id]);
 
@@ -119,17 +159,35 @@ export function GameHub({
 
   useEffect(() => {
     let cancelled = false;
+    const providerId = activeProvider?.id ?? 'default';
     setSyncing(true);
 
-    Promise.all([
-      syncLiveGameMetadata(game, activeProvider?.id ?? 'default'),
-      fetchLiveGameCatalog(game.id, false, activeProvider?.id),
-    ])
-      .then(([syncRes, catalogRes]) => {
-        if (!cancelled) {
-          setLiveSync(syncRes);
+    // Fetch catalog once (single-flight + client cached) and derive LiveSyncResult from it,
+    // only falling back to syncLiveGameMetadata if catalog fails — avoids doubling HTTP requests!
+    fetchLiveGameCatalog(game.id, false, providerId)
+      .then(async (catalogRes) => {
+        if (cancelled) return;
+        if (catalogRes) {
           setLiveCatalog(catalogRes);
-          setLastSyncedIso(catalogRes?.syncedAt || syncRes?.syncedAt || new Date().toISOString());
+          setLiveSync({
+            gameId: game.id,
+            provider: providerId,
+            sourceMode: catalogRes.sourceMode,
+            patch: catalogRes.patch,
+            fullVersion: catalogRes.fullVersion,
+            entityCount: catalogRes.heroes.length,
+            endpoint: catalogRes.endpoint,
+            officialNews: catalogRes.news,
+            syncedAt: catalogRes.syncedAt,
+            fromCache: catalogRes.fromCache,
+          });
+          setLastSyncedIso(catalogRes.syncedAt || new Date().toISOString());
+        } else {
+          const syncRes = await syncLiveGameMetadata(game, providerId);
+          if (!cancelled) {
+            setLiveSync(syncRes);
+            setLastSyncedIso(syncRes?.syncedAt || new Date().toISOString());
+          }
         }
       })
       .finally(() => {
@@ -142,23 +200,44 @@ export function GameHub({
   }, [game, activeProvider?.id]);
 
   const handleManualRefresh = () => {
+    const providerId = activeProvider?.id ?? 'default';
     setSyncing(true);
     Promise.all([
-      syncLiveGameMetadata(game, activeProvider?.id ?? 'default'),
-      fetchLiveGameCatalog(game.id, true, activeProvider?.id),
+      fetchLiveGameCatalog(game.id, true, providerId),
       ...(onRefreshAccountLive
         ? linkedAccounts.map((acc) => onRefreshAccountLive(acc, true))
         : []),
     ])
-      .then(([syncRes, catalogRes]) => {
-        setLiveSync(syncRes);
-        setLiveCatalog(catalogRes);
+      .then(async ([catalogRes]) => {
+        if (catalogRes) {
+          setLiveCatalog(catalogRes);
+          setLiveSync({
+            gameId: game.id,
+            provider: providerId,
+            sourceMode: catalogRes.sourceMode,
+            patch: catalogRes.patch,
+            fullVersion: catalogRes.fullVersion,
+            entityCount: catalogRes.heroes.length,
+            endpoint: catalogRes.endpoint,
+            officialNews: catalogRes.news,
+            syncedAt: catalogRes.syncedAt,
+            fromCache: false,
+          });
+        } else {
+          const syncRes = await syncLiveGameMetadata(game, providerId);
+          setLiveSync(syncRes);
+        }
         setLastSyncedIso(new Date().toISOString());
       })
       .finally(() => setSyncing(false));
   };
 
-  const currentCatalog = liveCatalog?.gameId === game.id ? liveCatalog : null;
+  const currentCatalog =
+    liveCatalog?.gameId === game.id
+      ? liveCatalog
+      : initialCatalog?.gameId === game.id
+        ? initialCatalog
+        : null;
   const currentSync = liveSync?.gameId === game.id ? liveSync : null;
 
   const allHeroes = currentCatalog?.heroes?.length ? currentCatalog.heroes : game.tierList;
@@ -196,17 +275,19 @@ export function GameHub({
     <div className="space-y-6">
       {/* When inspecting a specific Hero, render the dedicated Hero Detail Page with Builds & Path */}
       {selectedHero ? (
-        <HeroDetailView
-          key={`${game.id}:${selectedHero.id}`}
-          game={game}
-          hero={selectedHero}
-          allHeroes={allHeroes}
-          catalogItems={currentCatalog?.items}
-          runeTrees={currentCatalog?.runeTrees}
-          ddragonVersion={ddragonVersion}
-          onBack={() => setSelectedHeroState(null)}
-          onSelectHero={handleSelectHero}
-        />
+        <Suspense fallback={<SubViewFallback />}>
+          <HeroDetailView
+            key={`${game.id}:${selectedHero.id}`}
+            game={game}
+            hero={selectedHero}
+            allHeroes={allHeroes}
+            catalogItems={currentCatalog?.items}
+            runeTrees={currentCatalog?.runeTrees}
+            ddragonVersion={ddragonVersion}
+            onBack={() => setSelectedHeroState(null)}
+            onSelectHero={handleSelectHero}
+          />
+        </Suspense>
       ) : (
         <>
           {/* Centered Official Game Logo Header + Subtitle + Compact API Strip (up to 5 APIs) + Timestamp + Sync */}
@@ -221,6 +302,7 @@ export function GameHub({
                   <img
                     src={officialLogoUrl}
                     alt={`Logo oficial de ${game.name}`}
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     onError={() => setLogoFailed(true)}
                     className="h-16 sm:h-20 md:h-24 w-auto max-w-[300px] sm:max-w-[380px] object-contain drop-shadow-[0_6px_24px_rgba(0,0,0,0.65)]"
@@ -336,99 +418,103 @@ export function GameHub({
               ).map((tab) => {
                 const active = activeTab === tab.id;
                 return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                      active
-                        ? 'text-slate-900 dark:text-white border-[var(--game-accent)]'
-                        : 'text-slate-500 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
-          </nav>
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onMouseEnter={() => void subViewLoaders[tab.id]()}
+                      onFocus={() => void subViewLoaders[tab.id]()}
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'text-slate-900 dark:text-white border-[var(--game-accent)]'
+                          : 'text-slate-500 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
 
-          {/* Sub-View Content */}
-          <div>
-            {activeTab === 'profile' && activeProvider && (
-              <PlayerProfileView
-                game={game}
-                liveCatalog={currentCatalog}
-                activeProvider={activeProvider}
-                linkedAccounts={linkedAccounts}
-                livePlayerProfiles={livePlayerProfiles}
-                syncingAccountIds={syncingAccountIds}
-                accountSyncErrors={accountSyncErrors}
-                onRefreshAccountLive={onRefreshAccountLive}
-                onCacheLiveProfile={onCacheLiveProfile}
-                themeMode={themeMode}
-                ddragonVersion={ddragonVersion}
-                externalInspectTarget={externalInspectTarget}
-                onOpenAccountModal={onOpenAccountModal}
-                onAddAccount={onAddAccount}
-                onInspectHeroByName={handleInspectHeroByName}
-              />
-            )}
-            {activeTab === 'tierlist' && activeProvider && (
-              <TierListView
-                game={game}
-                liveCatalog={currentCatalog}
-                activeProvider={activeProvider}
-                ddragonVersion={ddragonVersion}
-                onSelectHero={handleSelectHero}
-              />
-            )}
-            {activeTab === 'ranking' && (
-              <RankingLiveView
-                game={game}
-                liveCatalog={currentCatalog}
-                ddragonVersion={ddragonVersion}
-                onInspectPlayer={(target) => {
-                  setExternalInspectTarget({ ...target, ts: Date.now() });
-                  setActiveTab('profile');
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
-                onInspectHeroByName={handleInspectHeroByName}
-              />
-            )}
-            {activeTab === 'items' && (
-              <ItemsCatalogView
-                game={game}
-                liveCatalog={currentCatalog}
-                ddragonVersion={ddragonVersion}
-              />
-            )}
-            {activeTab === 'draft' && activeProvider && (
-              <DraftSimulatorView
-                game={game}
-                liveHeroes={allHeroes}
-                activeProvider={activeProvider}
-                ddragonVersion={ddragonVersion}
-                onSelectHero={handleSelectHero}
-              />
-            )}
-            {activeTab === 'map' && (
-              <TacticalMapView
-                key={game.id}
-                game={game}
-                liveMapData={currentCatalog?.mapData}
-                allHeroes={allHeroes}
-                ddragonVersion={ddragonVersion}
-              />
-            )}
-            {activeTab === 'patches' && (
-              <PatchNotesView game={game} liveCatalog={currentCatalog} liveSync={currentSync} />
-            )}
-          </div>
-        </>
-      )}
+            {/* Sub-View Content */}
+            <div>
+              <Suspense fallback={<SubViewFallback />}>
+                {activeTab === 'profile' && activeProvider && (
+                  <PlayerProfileView
+                    game={game}
+                    liveCatalog={currentCatalog}
+                    activeProvider={activeProvider}
+                    linkedAccounts={linkedAccounts}
+                    livePlayerProfiles={livePlayerProfiles}
+                    syncingAccountIds={syncingAccountIds}
+                    accountSyncErrors={accountSyncErrors}
+                    onRefreshAccountLive={onRefreshAccountLive}
+                    onCacheLiveProfile={onCacheLiveProfile}
+                    themeMode={themeMode}
+                    ddragonVersion={ddragonVersion}
+                    externalInspectTarget={externalInspectTarget}
+                    onOpenAccountModal={onOpenAccountModal}
+                    onAddAccount={onAddAccount}
+                    onInspectHeroByName={handleInspectHeroByName}
+                  />
+                )}
+                {activeTab === 'tierlist' && activeProvider && (
+                  <TierListView
+                    game={game}
+                    liveCatalog={currentCatalog}
+                    activeProvider={activeProvider}
+                    ddragonVersion={ddragonVersion}
+                    onSelectHero={handleSelectHero}
+                  />
+                )}
+                {activeTab === 'ranking' && (
+                  <RankingLiveView
+                    game={game}
+                    liveCatalog={currentCatalog}
+                    ddragonVersion={ddragonVersion}
+                    onInspectPlayer={(target) => {
+                      setExternalInspectTarget({ ...target, ts: Date.now() });
+                      setActiveTab('profile');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    onInspectHeroByName={handleInspectHeroByName}
+                  />
+                )}
+                {activeTab === 'items' && (
+                  <ItemsCatalogView
+                    game={game}
+                    liveCatalog={currentCatalog}
+                    ddragonVersion={ddragonVersion}
+                  />
+                )}
+                {activeTab === 'draft' && activeProvider && (
+                  <DraftSimulatorView
+                    game={game}
+                    liveHeroes={allHeroes}
+                    activeProvider={activeProvider}
+                    ddragonVersion={ddragonVersion}
+                    onSelectHero={handleSelectHero}
+                  />
+                )}
+                {activeTab === 'map' && (
+                  <TacticalMapView
+                    key={game.id}
+                    game={game}
+                    liveMapData={currentCatalog?.mapData}
+                    allHeroes={allHeroes}
+                    ddragonVersion={ddragonVersion}
+                  />
+                )}
+                {activeTab === 'patches' && (
+                  <PatchNotesView game={game} liveCatalog={currentCatalog} liveSync={currentSync} />
+                )}
+              </Suspense>
+            </div>
+          </>
+        )}
     </div>
   );
 }

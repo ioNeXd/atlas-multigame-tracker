@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   Clock,
   Coins,
@@ -195,8 +195,10 @@ export function ItemsCatalogView({
     }
   }, [runeTrees, primaryTreeKey, secondaryTreeKey]);
 
+  const deferredSearch = useDeferredValue(search);
+
   const filteredItems = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     const list = modeScopedItems.filter((it) => {
       if (selectedCategory !== 'Todas' && it.category !== selectedCategory) return false;
       if (q) {
@@ -213,7 +215,7 @@ export function ItemsCatalogView({
       if (sortBy === 'winRate') return (b.winRate ?? 0) - (a.winRate ?? 0);
       return a.name.localeCompare(b.name, 'pt-BR');
     });
-  }, [modeScopedItems, selectedCategory, search, sortBy]);
+  }, [modeScopedItems, selectedCategory, deferredSearch, sortBy]);
 
   // Grouped Shop Sections for LoL (Official Client Shop Structure)
   const lolGroupedSections = useMemo(() => {
@@ -322,7 +324,7 @@ export function ItemsCatalogView({
           aria-label={`${item.name} — ${item.cost.toLocaleString('pt-BR')} ${game.resourceUnit}`}
           aria-pressed={isSelected}
           onClick={() => setSelectedItemId(isSelected ? null : item.id)}
-          className={`group w-full flex flex-col items-center gap-1 p-1.5 rounded-lg border transition-all focus:outline-none ${
+          className={`cv-card group w-full flex flex-col items-center gap-1 p-1.5 rounded-lg border transition-all focus:outline-none ${
             isSelected
               ? 'border-[var(--game-accent)] bg-[var(--game-accent)]/15 ring-2 ring-[var(--game-accent)]/50'
               : dlCat
@@ -336,6 +338,7 @@ export function ItemsCatalogView({
                 src={item.iconUrl}
                 alt={item.name}
                 loading="lazy"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 className="h-full w-full object-cover"
               />

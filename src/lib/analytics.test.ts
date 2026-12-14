@@ -24,6 +24,8 @@ import {
   buildLocalPlayerProfile,
   buildMatchMultiSeriesTimeline,
   buildOpggProfileUrl,
+  coalesceInFlight,
+  createBoundedTtlCache,
   parseOpggChampionMetaDetail,
   parseOpggLadderPayload,
   pickNextUnlinkedGameId,
@@ -1088,9 +1090,9 @@ test('buildAccountScopedMatches strictly uses real fetched livePlayerProfiles an
   assert.equal(dlComp.recentForm.length, 4);
 });
 
-test('Atlas exposes semantic version v0.8.7 and modular i18n registry with 100% EN & PT-BR coverage', () => {
-  assert.equal(ATLAS_VERSION, '0.8.7');
-  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.7');
+test('Atlas exposes semantic version v0.8.8 and modular i18n registry with 100% EN & PT-BR coverage', () => {
+  assert.equal(ATLAS_VERSION, '0.8.8');
+  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.8');
 
   const codes = REGISTERED_LOCALES.map((l) => l.code);
   assert.ok(codes.includes('pt-BR'));
@@ -2187,6 +2189,61 @@ test('parseOpggChampionMetaDetail builds 100% real builds, runes, skill order, a
   });
   assert.deepEqual(emptyParsed.builds, []);
   assert.deepEqual(emptyParsed.counters, []);
+});
+
+test('createBoundedTtlCache enforces LRU eviction and TTL expiry cleanly', () => {
+  const cache = createBoundedTtlCache<string>(2);
+  cache.set('a', 'alpha', 1000, 100);
+  cache.set('b', 'beta', 1000, 100);
+  // Touch 'a' so 'b' becomes least-recently used
+  assert.equal(cache.get('a', 200), 'alpha');
+  cache.set('c', 'gamma', 1000, 200);
+  assert.equal(cache.size(), 2);
+  assert.equal(cache.get('b', 250), undefined);
+  assert.equal(cache.get('a', 250), 'alpha');
+  assert.equal(cache.get('c', 250), 'gamma');
+
+  // Expired entries are purged on read
+  assert.equal(cache.get('a', 1500), undefined);
+  assert.equal(cache.size(), 1);
+  cache.clear();
+  assert.equal(cache.size(), 0);
+});
+
+test('coalesceInFlight deduplicates concurrent async work and cleans up on resolve and reject', async () => {
+  const registry = new Map<string, Promise<number>>();
+  let calls = 0;
+
+  const task = () =>
+    new Promise<number>((resolve) => {
+      calls += 1;
+      setTimeout(() => resolve(42), 15);
+    });
+
+  const [r1, r2, r3] = await Promise.all([
+    coalesceInFlight(registry, 'catalog:lol', task),
+    coalesceInFlight(registry, 'catalog:lol', task),
+    coalesceInFlight(registry, 'catalog:lol', task),
+  ]);
+
+  assert.equal(calls, 1);
+  assert.equal(r1, 42);
+  assert.equal(r2, 42);
+  assert.equal(r3, 42);
+  assert.equal(registry.size, 0);
+
+  // Subsequent call after completion runs fresh
+  const r4 = await coalesceInFlight(registry, 'catalog:lol', task);
+  assert.equal(calls, 2);
+  assert.equal(r4, 42);
+
+  // Rejecting task also cleans up the registry slot
+  const errRegistry = new Map<string, Promise<string>>();
+  await assert.rejects(
+    () => coalesceInFlight(errRegistry, 'fail-key', async () => Promise.reject(new Error('boom'))),
+    /boom/
+  );
+  assert.equal(errRegistry.size, 0);
 });
 
 

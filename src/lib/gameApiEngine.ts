@@ -1,8 +1,10 @@
 import {
   buildOpggProfileUrl,
   calculateKda,
+  coalesceInFlight,
   computePlayerPlayHabits,
   computeRosterTiers,
+  createBoundedTtlCache,
   formatLolPublicPatch,
   getRankEmblemUrl,
   inferLolChampionLanes,
@@ -66,28 +68,24 @@ export class ApiEngineError extends Error {
 
 const IS_BROWSER = typeof window !== 'undefined';
 
-interface CacheEntry<T> {
-  value: T;
-  expiresAt: number;
-}
-const apiCache = new Map<string, CacheEntry<unknown>>();
+const apiCache = createBoundedTtlCache<unknown>(450);
+const engineInFlight = new Map<string, Promise<unknown>>();
 
 export function clearGameApiCache(): void {
   apiCache.clear();
 }
 
 function getCached<T>(key: string): T | null {
-  const entry = apiCache.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    apiCache.delete(key);
-    return null;
-  }
-  return entry.value as T;
+  const value = apiCache.get(key);
+  return value === undefined ? null : (value as T);
 }
 
 function setCached<T>(key: string, value: T, ttlMs = 15 * 60 * 1000): void {
-  apiCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  apiCache.set(key, value, ttlMs);
+}
+
+function withInFlight<T>(key: string, factory: () => Promise<T>): Promise<T> {
+  return coalesceInFlight(engineInFlight, key, factory) as Promise<T>;
 }
 
 async function safeFetchJson(urlStr: string, timeoutMs = 8000): Promise<unknown> {
@@ -373,46 +371,79 @@ export async function getLolCatalog(
   const cached = getCached<LiveGameCatalog>(catalogCacheKey);
   if (cached) return { ...cached, fromCache: true };
 
-  const opggTierParam =
-    normalizedProvider === 'meta_index'
-      ? 'master_plus'
-      : normalizedProvider === 'community_dragon'
-        ? 'platinum_plus'
-        : 'emerald_plus';
+  const flightKey = forceRefresh ? `${catalogCacheKey}:refresh` : catalogCacheKey;
+  return withInFlight(flightKey, async () => {
+    const doubleChecked = !forceRefresh ? getCached<LiveGameCatalog>(catalogCacheKey) : null;
+    if (doubleChecked) return { ...doubleChecked, fromCache: true };
 
-  const { latest, versions } = await getLatestLolVersion();
-  const shortPatch = formatLolPublicPatch(latest);
+    const opggTierParam =
+      normalizedProvider === 'meta_index'
+        ? 'master_plus'
+        : normalizedProvider === 'community_dragon'
+          ? 'platinum_plus'
+          : 'emerald_plus';
 
-  const [champJson, itemJson, summonerJson, runesJson, opggChampsRaw] = (await Promise.all([
-    safeFetchJson(
-      `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(latest)}/data/pt_BR/champion.json`
-    ),
-    safeFetchJson(
-      `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(latest)}/data/pt_BR/item.json`
-    ),
-    safeFetchJson(
-      `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(latest)}/data/pt_BR/summoner.json`
-    ).catch(() => ({ data: {} })),
-    safeFetchJson(
-      `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(latest)}/data/pt_BR/runesReforged.json`
-    ).catch(() => []),
-    safeFetchJson(
-      `https://lol-api-champion.op.gg/api/global/champions/ranked?tier=${encodeURIComponent(opggTierParam)}`,
-      8500
-    ).catch(() => null),
-  ])) as [
-    {
-      data: Record<
-        string,
-        {
-          id: string;
-          key: string;
-          name: string;
-          title: string;
-          blurb: string;
-          partype?: string;
-          tags: string[];
-          info: { attack: number; defense: number; magic: number; difficulty: number };
+    const { latest, versions } = await getLatestLolVersion();
+    const shortPatch = formatLolPublicPatch(latest);
+
+    // Cache version-locked Riot Data Dragon static JSONs across all 3 LoL API providers
+    // so switching providers only fetches the lightweight OP.GG tier slice.
+    const ddragonBundleKey = `lol:ddragon-raw:${latest}`;
+    const cachedDdragon = !forceRefresh
+      ? getCached<[unknown, unknown, unknown, unknown]>(ddragonBundleKey)
+      : null;
+
+    const ddragonPromise = cachedDdragon
+      ? Promise.resolve(cachedDdragon)
+      : Promise.all([
+          safeFetchJson(
+            `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(latest)}/data/pt_BR/champion.json`
+          ),
+          safeFetchJson(
+            `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(latest)}/data/pt_BR/item.json`
+          ),
+          safeFetchJson(
+            `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(latest)}/data/pt_BR/summoner.json`
+          ).catch(() => ({ data: {} })),
+          safeFetchJson(
+            `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(latest)}/data/pt_BR/runesReforged.json`
+          ).catch(() => []),
+        ]).then((bundle) => {
+          setCached(ddragonBundleKey, bundle, 30 * 60 * 1000);
+          return bundle as [unknown, unknown, unknown, unknown];
+        });
+
+    const cachedBrLadder = !forceRefresh
+      ? getCached<LeaderboardEntryInfo[]>('lol:leaderboard:BR1')
+      : null;
+
+    const [ddragonBundle, opggChampsRaw, brLadderRaw] = await Promise.all([
+      ddragonPromise,
+      safeFetchJson(
+        `https://lol-api-champion.op.gg/api/global/champions/ranked?tier=${encodeURIComponent(opggTierParam)}`,
+        8500
+      ).catch(() => null),
+      cachedBrLadder
+        ? Promise.resolve(null)
+        : safeFetchJson(
+            'https://lol-api-summoner.op.gg/api/br/rankings/ladder?hl=en_US&page=1',
+            9000
+          ).catch(() => null),
+    ]);
+
+    const [champJson, itemJson, summonerJson, runesJson] = ddragonBundle as [
+      {
+        data: Record<
+          string,
+          {
+            id: string;
+            key: string;
+            name: string;
+            title: string;
+            blurb: string;
+            partype?: string;
+            tags: string[];
+            info: { attack: number; defense: number; magic: number; difficulty: number };
           stats: Record<string, number>;
         }
       >;
@@ -457,32 +488,33 @@ export async function getLolCatalog(
         runes: Array<{ id: number; name: string; icon: string; shortDesc?: string; longDesc?: string }>;
       }>;
     }>,
-    {
-      data?: Array<{
-        id: number;
-        average_stats?: {
+  ];
+
+  const typedOpggChamps = opggChampsRaw as {
+    data?: Array<{
+      id: number;
+      average_stats?: {
+        play?: number;
+        win_rate?: number;
+        pick_rate?: number;
+        ban_rate?: number;
+        kda?: number;
+        tier?: number;
+        rank?: number;
+        tier_data?: { rank?: number; rank_prev?: number };
+      };
+      positions?: Array<{
+        name?: string;
+        stats?: {
           play?: number;
           win_rate?: number;
           pick_rate?: number;
           ban_rate?: number;
           kda?: number;
-          tier?: number;
-          rank?: number;
-          tier_data?: { rank?: number; rank_prev?: number };
         };
-        positions?: Array<{
-          name?: string;
-          stats?: {
-            play?: number;
-            win_rate?: number;
-            pick_rate?: number;
-            ban_rate?: number;
-            kda?: number;
-          };
-        }>;
       }>;
-    } | null,
-  ];
+    }>;
+  } | null;
 
   const OPGG_POS_TO_PT: Record<string, string> = {
     TOP: 'Topo',
@@ -505,7 +537,7 @@ export async function getLolCatalog(
     }
   >();
 
-  for (const row of opggChampsRaw?.data ?? []) {
+  for (const row of typedOpggChamps?.data ?? []) {
     const avg = row?.average_stats;
     if (!row || typeof row.id !== 'number' || !avg) continue;
     const play = Math.max(0, Number(avg.play) || 0);
@@ -1092,7 +1124,14 @@ export async function getLolCatalog(
       ],
     },
     officialRanks: buildLolOfficialRanks(),
-    leaderboard: await fetchLolOpggRegionalLeaderboard('BR1', heroes).catch(() => []),
+    leaderboard: (() => {
+      if (cachedBrLadder) return cachedBrLadder;
+      const parsedBr = brLadderRaw ? parseOpggLadderPayload(brLadderRaw, 'BR1', heroes, 30) : [];
+      if (parsedBr.length > 0) {
+        setCached('lol:leaderboard:BR1', parsedBr, 10 * 60 * 1000);
+      }
+      return parsedBr;
+    })(),
     leaderboardRegion: 'BR1',
     activeMatches: [],
     patches,
@@ -1101,6 +1140,7 @@ export async function getLolCatalog(
 
   setCached(catalogCacheKey, catalog, 20 * 60 * 1000);
   return catalog;
+  });
 }
 
 const LOL_RANK_TIERS: Array<{ tier: number; key: string; name: string; color: string }> = [
@@ -1155,17 +1195,19 @@ async function fetchLolOpggRegionalLeaderboard(
   const cached = getCached<LeaderboardEntryInfo[]>(cacheKey);
   if (cached) return cached;
 
-  const raw = await safeFetchJson(
-    `https://lol-api-summoner.op.gg/api/${encodeURIComponent(opggRegion)}/rankings/ladder?hl=en_US&page=1`,
-    9000
-  ).catch(() => null);
+  return withInFlight(cacheKey, async () => {
+    const raw = await safeFetchJson(
+      `https://lol-api-summoner.op.gg/api/${encodeURIComponent(opggRegion)}/rankings/ladder?hl=en_US&page=1`,
+      9000
+    ).catch(() => null);
 
-  if (!raw) return [];
-  const entries = parseOpggLadderPayload(raw, normalizedRegion, heroes, 30);
-  if (entries.length > 0) {
-    setCached(cacheKey, entries, 10 * 60 * 1000);
-  }
-  return entries;
+    if (!raw) return [];
+    const entries = parseOpggLadderPayload(raw, normalizedRegion, heroes, 30);
+    if (entries.length > 0) {
+      setCached(cacheKey, entries, 10 * 60 * 1000);
+    }
+    return entries;
+  });
 }
 
 export async function getLolLeaderboard(
@@ -1196,6 +1238,7 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
     return cached;
   }
 
+  return withInFlight(cacheKey, async () => {
     const catalog = await getLolCatalog();
     const version = catalog.fullVersion;
     // Match exact Data Dragon casing (e.g. "ahri" -> "Ahri", "leesin" -> "LeeSin")
@@ -1558,6 +1601,7 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
 
     setCached(cacheKey, detail, 30 * 60 * 1000);
   return detail;
+  });
 }
 
 // =============================================================================
@@ -1934,55 +1978,77 @@ export async function getDeadlockCatalog(
   const cached = getCached<LiveGameCatalog>(catalogCacheKey);
   if (cached) return { ...cached, fromCache: true };
 
-  const badgeFilterQuery =
-    normalizedProvider === 'eternus_meta'
-      ? '?min_average_badge=90'
-      : normalizedProvider === 'steam_valve'
-        ? '?min_average_badge=60'
-        : '';
+  const flightKey = forceRefresh ? `${catalogCacheKey}:refresh` : catalogCacheKey;
+  return withInFlight(flightKey, async () => {
+    const doubleChecked = !forceRefresh ? getCached<LiveGameCatalog>(catalogCacheKey) : null;
+    if (doubleChecked) return { ...doubleChecked, fromCache: true };
 
-  const [
-    rawHeroesRes,
-    rawHeroStatsRes,
-    rawItemsRes,
-    rawItemStatsRes,
-    rawMapRes,
-    rawPatchesRes,
-    steamNewsRes,
-    steamAnnouncementsRes,
-    steamAppRes,
-    rawCountersRes,
-    rawSynergiesRes,
-    recentMatchesRes,
-    rawRanksRes,
-    rawLeaderboardRes,
-    rawActiveMatchesRes,
-  ] = await Promise.allSettled([
-    safeFetchJson('https://api.deadlock-api.com/v1/assets/heroes?language=brazilian', 9000),
-    safeFetchJson(`https://api.deadlock-api.com/v1/analytics/hero-stats${badgeFilterQuery}`, 9000),
-    safeFetchJson('https://api.deadlock-api.com/v1/assets/items?language=brazilian', 9000),
-    safeFetchJson(`https://api.deadlock-api.com/v1/analytics/item-stats${badgeFilterQuery}`, 9000),
-    safeFetchJson('https://api.deadlock-api.com/v1/assets/map', 7000),
-    safeFetchJson('https://api.deadlock-api.com/v1/patches', 7000),
-    safeFetchJson('https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=1422450&count=16', 7000),
-    safeFetchJson(
-      'https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=1422450&count=25&feeds=steam_community_announcements',
-      7500
-    ),
-    safeFetchJson('https://store.steampowered.com/api/appdetails?appids=1422450', 7000),
-    safeFetchJson(
-      `https://api.deadlock-api.com/v1/analytics/hero-counter-stats${badgeFilterQuery}`,
-      9000
-    ),
-    safeFetchJson(
-      `https://api.deadlock-api.com/v1/analytics/hero-synergy-stats${badgeFilterQuery}`,
-      9000
-    ),
-    safeFetchJson('https://api.deadlock-api.com/v1/matches/recently-fetched', 7000),
-    safeFetchJson('https://api.deadlock-api.com/v1/assets/ranks', 7000),
-    safeFetchJson('https://api.deadlock-api.com/v1/leaderboard/SAmerica', 7000),
-    safeFetchJson('https://api.deadlock-api.com/v1/matches/active', 7000),
-  ]);
+    const badgeFilterQuery =
+      normalizedProvider === 'eternus_meta'
+        ? '?min_average_badge=90'
+        : normalizedProvider === 'steam_valve'
+          ? '?min_average_badge=60'
+          : '';
+
+    // Cache the 11 provider-invariant static/news/map/rank endpoints across all Deadlock providers
+    // so switching providers only fetches the 4 badge-filtered analytics slices.
+    const staticBundleKey = 'deadlock:static-bundle';
+    const cachedStaticBundle = !forceRefresh
+      ? getCached<PromiseSettledResult<unknown>[]>(staticBundleKey)
+      : null;
+
+    const staticBundlePromise = cachedStaticBundle
+      ? Promise.resolve(cachedStaticBundle)
+      : Promise.allSettled([
+          safeFetchJson('https://api.deadlock-api.com/v1/assets/heroes?language=brazilian', 9000),
+          safeFetchJson('https://api.deadlock-api.com/v1/assets/items?language=brazilian', 9000),
+          safeFetchJson('https://api.deadlock-api.com/v1/assets/map', 7000),
+          safeFetchJson('https://api.deadlock-api.com/v1/patches', 7000),
+          safeFetchJson('https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=1422450&count=16', 7000),
+          safeFetchJson(
+            'https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=1422450&count=25&feeds=steam_community_announcements',
+            7500
+          ),
+          safeFetchJson('https://store.steampowered.com/api/appdetails?appids=1422450', 7000),
+          safeFetchJson('https://api.deadlock-api.com/v1/matches/recently-fetched', 7000),
+          safeFetchJson('https://api.deadlock-api.com/v1/assets/ranks', 7000),
+          safeFetchJson('https://api.deadlock-api.com/v1/leaderboard/SAmerica', 7000),
+          safeFetchJson('https://api.deadlock-api.com/v1/matches/active', 7000),
+        ]).then((res) => {
+          setCached(staticBundleKey, res, 15 * 60 * 1000);
+          return res;
+        });
+
+    const [staticResults, analyticsResults] = await Promise.all([
+      staticBundlePromise,
+      Promise.allSettled([
+        safeFetchJson(`https://api.deadlock-api.com/v1/analytics/hero-stats${badgeFilterQuery}`, 9000),
+        safeFetchJson(`https://api.deadlock-api.com/v1/analytics/item-stats${badgeFilterQuery}`, 9000),
+        safeFetchJson(
+          `https://api.deadlock-api.com/v1/analytics/hero-counter-stats${badgeFilterQuery}`,
+          9000
+        ),
+        safeFetchJson(
+          `https://api.deadlock-api.com/v1/analytics/hero-synergy-stats${badgeFilterQuery}`,
+          9000
+        ),
+      ]),
+    ]);
+
+    const [
+      rawHeroesRes,
+      rawItemsRes,
+      rawMapRes,
+      rawPatchesRes,
+      steamNewsRes,
+      steamAnnouncementsRes,
+      steamAppRes,
+      recentMatchesRes,
+      rawRanksRes,
+      rawLeaderboardRes,
+      rawActiveMatchesRes,
+    ] = staticResults;
+    const [rawHeroStatsRes, rawItemStatsRes, rawCountersRes, rawSynergiesRes] = analyticsResults;
 
   const rawHeroes = (
     rawHeroesRes.status === 'fulfilled' && Array.isArray(rawHeroesRes.value) ? rawHeroesRes.value : []
@@ -3204,6 +3270,7 @@ export async function getDeadlockCatalog(
   setCached('deadlock:ranks', officialRanks, 60 * 60 * 1000);
   setCached(catalogCacheKey, catalog, 15 * 60 * 1000);
   return catalog;
+  });
 }
 
 export async function getDeadlockLeaderboard(
@@ -3220,15 +3287,17 @@ export async function getDeadlockLeaderboard(
     return cached;
   }
 
-  await getDeadlockCatalog();
-  const heroById = getCached<Map<number, DeadlockApiHeroRaw>>('deadlock:rawHeroes') ?? new Map();
-  const raw = await safeFetchJson(
-    `https://api.deadlock-api.com/v1/leaderboard/${encodeURIComponent(region)}`,
-    8000
-  );
-  const payload = { region, entries: mapLeaderboardEntries(raw, heroById) };
-  setCached(cacheKey, payload, 5 * 60 * 1000);
-  return payload;
+  return withInFlight(cacheKey, async () => {
+    await getDeadlockCatalog();
+    const heroById = getCached<Map<number, DeadlockApiHeroRaw>>('deadlock:rawHeroes') ?? new Map();
+    const raw = await safeFetchJson(
+      `https://api.deadlock-api.com/v1/leaderboard/${encodeURIComponent(region)}`,
+      8000
+    );
+    const payload = { region, entries: mapLeaderboardEntries(raw, heroById) };
+    setCached(cacheKey, payload, 5 * 60 * 1000);
+    return payload;
+  });
 }
 
 
@@ -3245,6 +3314,7 @@ export async function getDeadlockHeroDetail(rawIdInput: string | number): Promis
     return cached;
   }
 
+  return withInFlight(cacheKey, async () => {
     const catalog = await getDeadlockCatalog();
     const heroById = getCached<Map<number, DeadlockApiHeroRaw>>('deadlock:rawHeroes');
     const upgradeItemById = getCached<Map<number, CatalogItem>>('deadlock:upgradeItems');
@@ -3904,6 +3974,7 @@ export async function getDeadlockHeroDetail(rawIdInput: string | number): Promis
 
     setCached(cacheKey, detail, 20 * 60 * 1000);
   return detail;
+  });
 }
 
 

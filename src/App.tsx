@@ -1,14 +1,46 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Globe2, Menu, PanelLeftOpen } from 'lucide-react';
-import { AccountModal } from './components/AccountModal';
 import { AtlasHub } from './components/AtlasHub';
 import { AtlasLogo } from './components/AtlasLogo';
-import { CentralDashboard } from './components/CentralDashboard';
-import { GameHub } from './components/GameHub';
 import { LanguageFlag } from './components/LanguageFlag';
 import { Sidebar, type ActiveRoute } from './components/Sidebar';
-import { TranslationPanelModal } from './components/TranslationPanelModal';
 import { useI18n } from './i18n/I18nContext';
+
+const loadCentralDashboard = () =>
+  import('./components/CentralDashboard').then((m) => ({ default: m.CentralDashboard }));
+const loadGameHub = () =>
+  import('./components/GameHub').then((m) => ({ default: m.GameHub }));
+const loadAccountModal = () =>
+  import('./components/AccountModal').then((m) => ({ default: m.AccountModal }));
+const loadTranslationModal = () =>
+  import('./components/TranslationPanelModal').then((m) => ({
+    default: m.TranslationPanelModal,
+  }));
+
+const CentralDashboard = lazy(loadCentralDashboard);
+const GameHub = lazy(loadGameHub);
+const AccountModal = lazy(loadAccountModal);
+const TranslationPanelModal = lazy(loadTranslationModal);
+
+function RouteLoadingFallback() {
+  return (
+    <div
+      className="min-h-[360px] flex items-center justify-center rounded-xl border surface-card animate-pulse"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="flex flex-col items-center gap-3">
+        <div
+          className="h-7 w-7 rounded-full border-2 border-t-transparent animate-spin"
+          style={{ borderColor: 'var(--game-accent)', borderTopColor: 'transparent' }}
+        />
+        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+          Carregando módulo...
+        </span>
+      </div>
+    </div>
+  );
+}
 import {
   getDefaultProviderIdForGame,
   getProfileSyncCacheKey,
@@ -122,29 +154,61 @@ export default function App() {
     [games, normalizedProfile.preferredApis]
   );
 
-  // Preload official live catalogs using each game's chosen API provider so icons, portraits & telemetry stay in sync globally
+  // Warm official live catalogs in the background after first paint on Hub (idle callback),
+  // or immediately when the user is on Dashboard / a Game route.
+  const routeNeedsImmediateCatalogs = route.type !== 'hub';
   useEffect(() => {
     let cancelled = false;
-    Promise.all(
-      games.map(async (g) => {
-        const providerId =
-          normalizedProfile.preferredApis[g.id] || getDefaultProviderIdForGame(g.id);
-        const cat = await fetchLiveGameCatalog(g.id, false, providerId);
-        return [g.id, cat] as const;
-      })
-    ).then((entries) => {
-      if (cancelled) return;
-      const next: Record<string, LiveGameCatalog> = {};
-      for (const [id, cat] of entries) {
-        if (cat) next[id] = cat;
-      }
-      setLiveCatalogs(next);
-    });
+    let idleId: number | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const runLoad = () => {
+      Promise.all(
+        games.map(async (g) => {
+          const providerId =
+            normalizedProfile.preferredApis[g.id] || getDefaultProviderIdForGame(g.id);
+          const cat = await fetchLiveGameCatalog(g.id, false, providerId);
+          return [g.id, cat] as const;
+        })
+      ).then((entries) => {
+        if (cancelled) return;
+        setLiveCatalogs((prev) => {
+          const next: Record<string, LiveGameCatalog> = { ...prev };
+          for (const [id, cat] of entries) {
+            if (cat) next[id] = cat;
+          }
+          return next;
+        });
+      });
+    };
+
+    const idleWin =
+      typeof window !== 'undefined'
+        ? (window as Window & {
+            requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+            cancelIdleCallback?: (id: number) => void;
+          })
+        : null;
+
+    if (routeNeedsImmediateCatalogs) {
+      runLoad();
+    } else if (idleWin && typeof idleWin.requestIdleCallback === 'function') {
+      idleId = idleWin.requestIdleCallback(runLoad, { timeout: 1400 });
+    } else {
+      timeoutId = globalThis.setTimeout(runLoad, 700);
+    }
+
     return () => {
       cancelled = true;
+      if (idleId !== null && idleWin && typeof idleWin.cancelIdleCallback === 'function') {
+        idleWin.cancelIdleCallback(idleId);
+      }
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [games, preferredApisSignature]);
+  }, [games, preferredApisSignature, routeNeedsImmediateCatalogs]);
 
   const activeGame = useMemo(() => {
     if (route.type !== 'game') return null;
@@ -176,16 +240,16 @@ export default function App() {
     root.style.setProperty('--game-secondary', targetSecondary);
   }, [activeGame, normalizedProfile.themeMode]);
 
-  const handleToggleThemeMode = () => {
+  const handleToggleThemeMode = useCallback(() => {
     setProfile((prev) =>
       normalizeCookieProfile({
         ...prev,
         themeMode: prev.themeMode === 'dark' ? 'light' : 'dark',
       })
     );
-  };
+  }, []);
 
-  const handleSelectProfile = (profileId: string) => {
+  const handleSelectProfile = useCallback((profileId: string) => {
     setProfile((prev) => {
       const norm = normalizeCookieProfile(prev);
       const exists = (norm.profiles ?? []).some((p) => p.id === profileId);
@@ -195,7 +259,7 @@ export default function App() {
         activeProfileId: profileId,
       });
     });
-  };
+  }, []);
 
   const handleCreateProfile = (name: string, role: PlayerProfileRole) => {
     const cleanName = name.trim();
@@ -325,14 +389,14 @@ export default function App() {
     });
   };
 
-  const handleChangePreferredApi = (gameId: string, providerId: string) => {
+  const handleChangePreferredApi = useCallback((gameId: string, providerId: string) => {
     setProfile((prev) =>
       normalizeCookieProfile({
         ...prev,
         preferredApis: { ...prev.preferredApis, [gameId]: providerId },
       })
     );
-  };
+  }, []);
 
   const handleCacheLiveProfile = useCallback(
     (account: LinkedAccount, profileData: PlayerProfileData) => {
@@ -769,6 +833,14 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
+                onMouseEnter={() => {
+                  if (item.target.type === 'dashboard') void loadCentralDashboard();
+                  else if (item.target.type === 'game') void loadGameHub();
+                }}
+                onFocus={() => {
+                  if (item.target.type === 'dashboard') void loadCentralDashboard();
+                  else if (item.target.type === 'game') void loadGameHub();
+                }}
                 onClick={() => setRoute(item.target)}
                 className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                   item.active
@@ -814,6 +886,7 @@ export default function App() {
               })}
               <button
                 type="button"
+                onMouseEnter={() => void loadTranslationModal()}
                 onClick={() => setTranslationModalOpen(true)}
                 title={t('translations.title')}
                 aria-label={t('nav.translations')}
@@ -825,6 +898,7 @@ export default function App() {
 
             <button
               type="button"
+              onMouseEnter={() => void loadAccountModal()}
               onClick={() => setAccountModalOpen(true)}
               className="px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
               style={{
@@ -887,46 +961,51 @@ export default function App() {
           )}
 
           {route.type === 'dashboard' && (
-            <CentralDashboard
-              games={games}
-              accounts={activeAccounts}
-              profiles={profiles}
-              activeProfile={activeProfile}
-              onSelectProfile={handleSelectProfile}
-              liveCatalogs={liveCatalogs}
-              livePlayerProfiles={livePlayerProfiles}
-              syncingAccountIds={syncingAccountIds}
-              preferredApis={normalizedProfile.preferredApis}
-              onRefreshAccounts={handleFinishAndSyncAccounts}
-              themeMode={normalizedProfile.themeMode}
-              onSelectGame={(gameId) => {
-                setPendingInspectPlayer(null);
-                setRoute({ type: 'game', gameId });
-              }}
-              onOpenAccountModal={() => setAccountModalOpen(true)}
-            />
+            <Suspense fallback={<RouteLoadingFallback />}>
+              <CentralDashboard
+                games={games}
+                accounts={activeAccounts}
+                profiles={profiles}
+                activeProfile={activeProfile}
+                onSelectProfile={handleSelectProfile}
+                liveCatalogs={liveCatalogs}
+                livePlayerProfiles={livePlayerProfiles}
+                syncingAccountIds={syncingAccountIds}
+                preferredApis={normalizedProfile.preferredApis}
+                onRefreshAccounts={handleFinishAndSyncAccounts}
+                themeMode={normalizedProfile.themeMode}
+                onSelectGame={(gameId) => {
+                  setPendingInspectPlayer(null);
+                  setRoute({ type: 'game', gameId });
+                }}
+                onOpenAccountModal={() => setAccountModalOpen(true)}
+              />
+            </Suspense>
           )}
 
           {route.type === 'game' && activeGame && (
-            <GameHub
-              game={activeGame}
-              preferredApiId={normalizedProfile.preferredApis[activeGame.id]}
-              onChangePreferredApi={handleChangePreferredApi}
-              linkedAccounts={activeAccounts.filter((a) => a.gameId === activeGame.id)}
-              livePlayerProfiles={livePlayerProfiles}
-              syncingAccountIds={syncingAccountIds}
-              accountSyncErrors={accountSyncErrors}
-              onRefreshAccountLive={syncSingleAccountLive}
-              onCacheLiveProfile={handleCacheLiveProfile}
-              themeMode={normalizedProfile.themeMode}
-              initialInspectTarget={
-                pendingInspectPlayer && pendingInspectPlayer.gameId === activeGame.id
-                  ? pendingInspectPlayer
-                  : null
-              }
-              onOpenAccountModal={() => setAccountModalOpen(true)}
-              onAddAccount={handleAddAccount}
-            />
+            <Suspense fallback={<RouteLoadingFallback />}>
+              <GameHub
+                game={activeGame}
+                initialCatalog={liveCatalogs[activeGame.id] ?? null}
+                preferredApiId={normalizedProfile.preferredApis[activeGame.id]}
+                onChangePreferredApi={handleChangePreferredApi}
+                linkedAccounts={activeAccounts.filter((a) => a.gameId === activeGame.id)}
+                livePlayerProfiles={livePlayerProfiles}
+                syncingAccountIds={syncingAccountIds}
+                accountSyncErrors={accountSyncErrors}
+                onRefreshAccountLive={syncSingleAccountLive}
+                onCacheLiveProfile={handleCacheLiveProfile}
+                themeMode={normalizedProfile.themeMode}
+                initialInspectTarget={
+                  pendingInspectPlayer && pendingInspectPlayer.gameId === activeGame.id
+                    ? pendingInspectPlayer
+                    : null
+                }
+                onOpenAccountModal={() => setAccountModalOpen(true)}
+                onAddAccount={handleAddAccount}
+              />
+            </Suspense>
           )}
         </main>
       </div>
@@ -957,31 +1036,39 @@ export default function App() {
         </div>
       </footer>
 
-      <TranslationPanelModal
-        open={translationModalOpen}
-        onClose={() => setTranslationModalOpen(false)}
-      />
+      {translationModalOpen && (
+        <Suspense fallback={null}>
+          <TranslationPanelModal
+            open={translationModalOpen}
+            onClose={() => setTranslationModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
-      <AccountModal
-        open={accountModalOpen}
-        onClose={() => setAccountModalOpen(false)}
-        onFinishAndSync={handleFinishAndSyncAccounts}
-        isSyncingApi={isSyncingProfileApi}
-        profile={normalizedProfile}
-        games={games}
-        accounts={activeAccounts}
-        profiles={profiles}
-        activeProfile={activeProfile}
-        onSelectProfile={handleSelectProfile}
-        onCreateProfile={handleCreateProfile}
-        onSetMainProfile={handleSetMainProfile}
-        onRenameProfile={handleRenameProfile}
-        onDeleteProfile={handleDeleteProfile}
-        onAddAccount={handleAddAccount}
-        onRemoveAccount={handleRemoveAccount}
-        onExportJson={handleExportProfileJson}
-        onImportJson={handleImportProfileJson}
-      />
+      {accountModalOpen && (
+        <Suspense fallback={null}>
+          <AccountModal
+            open={accountModalOpen}
+            onClose={() => setAccountModalOpen(false)}
+            onFinishAndSync={handleFinishAndSyncAccounts}
+            isSyncingApi={isSyncingProfileApi}
+            profile={normalizedProfile}
+            games={games}
+            accounts={activeAccounts}
+            profiles={profiles}
+            activeProfile={activeProfile}
+            onSelectProfile={handleSelectProfile}
+            onCreateProfile={handleCreateProfile}
+            onSetMainProfile={handleSetMainProfile}
+            onRenameProfile={handleRenameProfile}
+            onDeleteProfile={handleDeleteProfile}
+            onAddAccount={handleAddAccount}
+            onRemoveAccount={handleRemoveAccount}
+            onExportJson={handleExportProfileJson}
+            onImportJson={handleImportProfileJson}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

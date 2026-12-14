@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpDown,
@@ -83,12 +83,14 @@ export function TierListView({
     setPage(1);
   }, [game.id]);
 
+  const deferredSearch = useDeferredValue(search);
+
   useEffect(() => {
     setPage(1);
-  }, [selectedFunction, selectedLane, selectedTier, search, sortBy, sortAsc]);
+  }, [selectedFunction, selectedLane, selectedTier, deferredSearch, sortBy, sortAsc]);
 
   const rows = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     const mapped = sourceHeroes.map((entry) =>
       applyPerspectiveToTierEntry(entry, activeProvider)
     );
@@ -137,7 +139,7 @@ export function TierListView({
       }
       return sortAsc ? diff : -diff;
     });
-  }, [sourceHeroes, activeProvider, selectedFunction, selectedLane, selectedTier, search, sortBy, sortAsc, game.id]);
+  }, [sourceHeroes, activeProvider, selectedFunction, selectedLane, selectedTier, deferredSearch, sortBy, sortAsc, game.id]);
 
   const effectivePageSize = showAll ? Math.max(1, rows.length) : PAGE_SIZE;
   const totalPages = Math.max(1, Math.ceil(rows.length / effectivePageSize));
@@ -420,7 +422,7 @@ export function TierListView({
                     <tr
                       key={entry.id}
                       onClick={() => onSelectHero(entry)}
-                      className="hover:bg-slate-500/5 transition-colors cursor-pointer group"
+                      className="cv-row hover:bg-slate-500/5 transition-colors cursor-pointer group"
                     >
                       <td className="px-4 py-3 font-mono-tabular text-xs text-slate-500 dark:text-slate-400">
                         {globalRank}
