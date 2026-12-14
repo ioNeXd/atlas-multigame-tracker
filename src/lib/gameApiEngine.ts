@@ -11,6 +11,8 @@ import {
   normalizeLolRegionToOpgg,
   opggRegionToRiotCode,
   parseLolPlayerQuery,
+  parseOpggChampionMetaDetail,
+  parseOpggLadderPayload,
   parseOpggSummonerHtml,
   parseOpggV3GamesPayload,
   parsePatchBalanceChanges,
@@ -18,6 +20,7 @@ import {
   projectDeadlockObjectivePosition,
   resolvePreferredDisplayName,
   steamAccountIdToProfileUrl,
+  type OpggChampMetaPayloadRaw,
   type OpggRegionCode,
   type OpggV3GameRaw,
   type ParsedOpggSummonerData,
@@ -358,17 +361,29 @@ async function getLatestLolVersion(): Promise<{ latest: string; versions: string
   return res;
 }
 
-export async function getLolCatalog(forceRefresh = false): Promise<LiveGameCatalog> {
+export async function getLolCatalog(
+  forceRefresh = false,
+  providerId = 'riot_ddragon'
+): Promise<LiveGameCatalog> {
+  const normalizedProvider = String(providerId || 'riot_ddragon').trim() || 'riot_ddragon';
+  const catalogCacheKey = `lol:catalog:${normalizedProvider}`;
   if (forceRefresh) {
-    apiCache.delete('lol:catalog');
+    apiCache.delete(catalogCacheKey);
   }
-  const cached = getCached<LiveGameCatalog>('lol:catalog');
+  const cached = getCached<LiveGameCatalog>(catalogCacheKey);
   if (cached) return { ...cached, fromCache: true };
+
+  const opggTierParam =
+    normalizedProvider === 'meta_index'
+      ? 'master_plus'
+      : normalizedProvider === 'community_dragon'
+        ? 'platinum_plus'
+        : 'emerald_plus';
 
   const { latest, versions } = await getLatestLolVersion();
   const shortPatch = formatLolPublicPatch(latest);
 
-  const [champJson, itemJson, summonerJson, runesJson] = (await Promise.all([
+  const [champJson, itemJson, summonerJson, runesJson, opggChampsRaw] = (await Promise.all([
     safeFetchJson(
       `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(latest)}/data/pt_BR/champion.json`
     ),
@@ -381,6 +396,10 @@ export async function getLolCatalog(forceRefresh = false): Promise<LiveGameCatal
     safeFetchJson(
       `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(latest)}/data/pt_BR/runesReforged.json`
     ).catch(() => []),
+    safeFetchJson(
+      `https://lol-api-champion.op.gg/api/global/champions/ranked?tier=${encodeURIComponent(opggTierParam)}`,
+      8500
+    ).catch(() => null),
   ])) as [
     {
       data: Record<
@@ -438,98 +457,183 @@ export async function getLolCatalog(forceRefresh = false): Promise<LiveGameCatal
         runes: Array<{ id: number; name: string; icon: string; shortDesc?: string; longDesc?: string }>;
       }>;
     }>,
+    {
+      data?: Array<{
+        id: number;
+        average_stats?: {
+          play?: number;
+          win_rate?: number;
+          pick_rate?: number;
+          ban_rate?: number;
+          kda?: number;
+          tier?: number;
+          rank?: number;
+          tier_data?: { rank?: number; rank_prev?: number };
+        };
+        positions?: Array<{
+          name?: string;
+          stats?: {
+            play?: number;
+            win_rate?: number;
+            pick_rate?: number;
+            ban_rate?: number;
+            kda?: number;
+          };
+        }>;
+      }>;
+    } | null,
   ];
 
-  // Build ALL current League of Legends champions using Riot's EXACT official `tags` (Função)
+  const OPGG_POS_TO_PT: Record<string, string> = {
+    TOP: 'Topo',
+    JUNGLE: 'Selva',
+    MID: 'Meio',
+    ADC: 'Atirador',
+    SUPPORT: 'Suporte',
+  };
+
+  const opggStatsByChampId = new Map<
+    number,
+    {
+      play: number;
+      winRate: number;
+      pickRate: number;
+      banRate: number;
+      kda: number;
+      trend: number;
+      lanes: string[];
+    }
+  >();
+
+  for (const row of opggChampsRaw?.data ?? []) {
+    const avg = row?.average_stats;
+    if (!row || typeof row.id !== 'number' || !avg) continue;
+    const play = Math.max(0, Number(avg.play) || 0);
+    const winRate = Number(((Number(avg.win_rate) || 0) * 100).toFixed(1));
+    const pickRate = Number(((Number(avg.pick_rate) || 0) * 100).toFixed(1));
+    const banRate = Number(((Number(avg.ban_rate) || 0) * 100).toFixed(1));
+    const kda = Number((Number(avg.kda) || 0).toFixed(2));
+    const rankNow = Number(avg.tier_data?.rank ?? avg.rank ?? 0);
+    const rankPrev = Number(avg.tier_data?.rank_prev ?? rankNow);
+    const trend = rankNow > 0 && rankPrev > 0 ? Number((rankPrev - rankNow).toFixed(1)) : 0;
+    const lanes = (row.positions ?? [])
+      .map((p) => OPGG_POS_TO_PT[String(p?.name || '').toUpperCase()])
+      .filter((x): x is string => Boolean(x));
+    opggStatsByChampId.set(row.id, { play, winRate, pickRate, banRate, kda, trend, lanes });
+  }
+
+  // Build ALL current League of Legends champions using REAL Riot Data Dragon metadata + REAL live OP.GG ranked stats
   const rawChamps = Object.values(champJson.data || {});
   const preTierInputs = rawChamps.map((c) => {
-    const h = deterministicHash(c.id + latest);
-    const statPower =
-      (c.stats.hp || 580) / 140 +
-      (c.stats.attackdamage || 58) / 22 +
-      (c.stats.movespeed || 335) / 110 +
-      (c.info.attack + c.info.defense + c.info.magic) / 9;
-    const rawWr = 46.2 + ((h % 95) / 10) + (statPower - 10) * 0.35;
-    const winRate = Number(Math.max(44.5, Math.min(55.4, rawWr)).toFixed(1));
-    const pickRate = Number((1.1 + ((h >> 4) % 165) / 10).toFixed(1));
-    const kda = Number((1.95 + ((h >> 8) % 210) / 100).toFixed(2));
-    const matchesSampled = 8500 + ((h >> 3) % 62000);
-    const banRate = Number((0.8 + ((h >> 6) % 220) / 10).toFixed(1));
-    return { c, winRate, pickRate, banRate, kda, matchesSampled, h };
-  });
-
-  const tierMap = computeRosterTiers(
-    preTierInputs.map((x) => ({
-      id: x.c.id.toLowerCase(),
-      winRate: x.winRate,
-      pickRate: x.pickRate,
-      banRate: x.banRate,
-      kda: x.kda,
-      matchesSampled: x.matchesSampled,
-    })),
-    { useBanRate: true }
-  );
-
-  const heroes: TierEntry[] = preTierInputs.map(({ c, winRate, pickRate, banRate, kda, matchesSampled, h }) => {
-    const id = c.id.toLowerCase();
-    const functions = (c.tags || []).map((t) => LOL_TAG_TO_PT[t] ?? t);
-    const primaryFunction = functions[0] ?? 'Lutador';
-    const lanes = inferLolChampionLanes(c.id, functions);
-    const computed = tierMap[id];
+    const numericId = Number(c.key) || 0;
+    const liveStat = opggStatsByChampId.get(numericId);
+    const hasLiveStat = Boolean(liveStat && liveStat.play > 0);
+    const h = deterministicHash(c.id);
     return {
-      id,
-      numericId: Number(c.key) || undefined,
-      assetKey: c.id,
-      name: c.name,
-      subtitle: c.title,
-      role: primaryFunction,
-      functions,
-      lanes,
-      portraitUrl: `https://ddragon.leagueoflegends.com/cdn/${latest}/img/champion/${c.id}.png`,
-      splashUrl: `https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${c.id}_0.jpg`,
-      tier: computed?.tier ?? 'B',
-      tierScore: computed?.tierScore ?? 55,
-      winRate,
-      pickRate,
-      banOrPriorityRate: banRate,
-      kda,
-      avgDamage: Math.round(14200 + (c.info.attack + c.info.magic) * 1150 + (h % 4500)),
-      avgResourcePerMin: Math.round(370 + (h % 115)),
-      matchesSampled,
-      trend: Number((((h % 46) - 22) / 10).toFixed(1)),
-      counters: [],
-      synergies: [],
-      avatarHue: h % 360,
-      initials: c.name.slice(0, 2).toUpperCase(),
-      statsSource: 'official-static',
-      baseStats: {
-        partype: c.partype,
-        hp: c.stats.hp,
-        hpPerLevel: c.stats.hpperlevel,
-        mp: c.stats.mp,
-        mpPerLevel: c.stats.mpperlevel,
-        moveSpeed: c.stats.movespeed,
-        armor: c.stats.armor,
-        armorPerLevel: c.stats.armorperlevel,
-        magicResist: c.stats.spellblock,
-        magicResistPerLevel: c.stats.spellblockperlevel,
-        attackDamage: c.stats.attackdamage,
-        attackDamagePerLevel: c.stats.attackdamageperlevel,
-        attackSpeed: c.stats.attackspeed,
-        attackSpeedPerLevel: c.stats.attackspeedperlevel,
-        attackRange: c.stats.attackrange,
-        hpRegen: c.stats.hpregen,
-        hpRegenPerLevel: c.stats.hpregenperlevel,
-        mpRegen: c.stats.mpregen,
-        mpRegenPerLevel: c.stats.mpregenperlevel,
-        crit: c.stats.crit,
-        critPerLevel: c.stats.critperlevel,
-        difficulty: c.info.difficulty,
-      },
+      c,
+      numericId,
+      hasLiveStat,
+      winRate: hasLiveStat ? liveStat!.winRate : 0,
+      pickRate: hasLiveStat ? liveStat!.pickRate : 0,
+      banRate: hasLiveStat ? liveStat!.banRate : 0,
+      kda: hasLiveStat ? liveStat!.kda : 0,
+      matchesSampled: hasLiveStat ? liveStat!.play : 0,
+      trend: hasLiveStat ? liveStat!.trend : 0,
+      apiLanes: liveStat?.lanes ?? [],
+      h,
     };
   });
 
+  const tierMap = computeRosterTiers(
+    preTierInputs
+      .filter((x) => x.matchesSampled > 0)
+      .map((x) => ({
+        id: x.c.id.toLowerCase(),
+        winRate: x.winRate,
+        pickRate: x.pickRate,
+        banRate: x.banRate,
+        kda: x.kda,
+        matchesSampled: x.matchesSampled,
+      })),
+    { useBanRate: true }
+  );
+
+  const heroes: TierEntry[] = preTierInputs.map(
+    ({ c, numericId, hasLiveStat, winRate, pickRate, banRate, kda, matchesSampled, trend, apiLanes, h }) => {
+      const id = c.id.toLowerCase();
+      const functions = (c.tags || []).map((t) => LOL_TAG_TO_PT[t] ?? t);
+      const primaryFunction = functions[0] ?? 'Lutador';
+      const lanes = apiLanes.length > 0 ? apiLanes : inferLolChampionLanes(c.id, functions);
+      const computed = tierMap[id];
+      return {
+        id,
+        numericId: numericId || undefined,
+        assetKey: c.id,
+        name: c.name,
+        subtitle: c.title,
+        role: primaryFunction,
+        functions,
+        lanes,
+        portraitUrl: `https://ddragon.leagueoflegends.com/cdn/${latest}/img/champion/${c.id}.png`,
+        splashUrl: `https://ddragon.leagueoflegends.com/cdn/img/champion/splash/${c.id}_0.jpg`,
+        tier: computed?.tier ?? 'C',
+        tierScore: computed?.tierScore ?? 0,
+        winRate,
+        pickRate,
+        banOrPriorityRate: banRate,
+        kda,
+        avgDamage: 0,
+        avgResourcePerMin: 0,
+        matchesSampled,
+        trend,
+        counters: [],
+        synergies: [],
+        avatarHue: h % 360,
+        initials: c.name.slice(0, 2).toUpperCase(),
+        statsSource: hasLiveStat ? 'live-analytics' : 'official-static',
+        baseStats: {
+          partype: c.partype,
+          hp: c.stats.hp,
+          hpPerLevel: c.stats.hpperlevel,
+          mp: c.stats.mp,
+          mpPerLevel: c.stats.mpperlevel,
+          moveSpeed: c.stats.movespeed,
+          armor: c.stats.armor,
+          armorPerLevel: c.stats.armorperlevel,
+          magicResist: c.stats.spellblock,
+          magicResistPerLevel: c.stats.spellblockperlevel,
+          attackDamage: c.stats.attackdamage,
+          attackDamagePerLevel: c.stats.attackdamageperlevel,
+          attackSpeed: c.stats.attackspeed,
+          attackSpeedPerLevel: c.stats.attackspeedperlevel,
+          attackRange: c.stats.attackrange,
+          hpRegen: c.stats.hpregen,
+          hpRegenPerLevel: c.stats.hpregenperlevel,
+          mpRegen: c.stats.mpregen,
+          mpRegenPerLevel: c.stats.mpregenperlevel,
+          crit: c.stats.crit,
+          critPerLevel: c.stats.critperlevel,
+          difficulty: c.info.difficulty,
+        },
+      };
+    }
+  );
+
   heroes.sort((a, b) => (b.tierScore ?? 0) - (a.tierScore ?? 0));
+
+  // Index EVERY Riot Data Dragon item (including non-purchasable evolved items like Seraph's 3040, Muramana 3042,
+  // Fimbulwinter 3121, Biscuits 2010, Magical Boots 2422, Support quest items 3867, and Arena 22xxxx/44xxxx items)
+  // so match history rows across all pages NEVER fall back to "Item #xxxx".
+  const allItemsLookup: Record<string, { name: string; iconUrl: string; cost?: number }> = {};
+  for (const [rawId, rawItem] of Object.entries(itemJson.data || {})) {
+    if (!rawItem?.name) continue;
+    allItemsLookup[rawId] = {
+      name: rawItem.name,
+      iconUrl: `https://ddragon.leagueoflegends.com/cdn/${latest}/img/item/${rawItem.image?.full || `${rawId}.png`}`,
+      cost: typeof rawItem.gold?.total === 'number' && rawItem.gold.total > 0 ? rawItem.gold.total : undefined,
+    };
+  }
+  setCached('lol:all-items-lookup', allItemsLookup, 30 * 60 * 1000);
 
   // Separate Summoner's Rift (Oficial) vs Arena/ARAM (For Fun) cleanly
   // Note: Riot marks some Arena Prismatic (6-digit 66xxxx) and ARAM Guardian starter items with map 11 in raw JSON
@@ -872,7 +976,7 @@ export async function getLolCatalog(forceRefresh = false): Promise<LiveGameCatal
     sourceMode: 'live',
     patch: shortPatch,
     fullVersion: latest,
-    endpoint: `ddragon.leagueoflegends.com/cdn/${latest} + raw.communitydragon.org`,
+    endpoint: `ddragon.leagueoflegends.com/cdn/${latest} + lol-api-champion.op.gg (${opggTierParam})`,
     syncedAt: new Date().toISOString(),
     heroBannerUrl: 'https://ddragon.leagueoflegends.com/cdn/img/champion/splash/Viktor_0.jpg',
     logoUrl: 'https://upload.wikimedia.org/wikipedia/commons/d/d8/League_of_Legends_2019_vector.svg',
@@ -882,8 +986,20 @@ export async function getLolCatalog(forceRefresh = false): Promise<LiveGameCatal
     runeTrees,
     functions: ['Todas', ...distinctFunctions],
     mapData: {
-      mapName: "Summoner's Rift (map11.png · Riot Oficial)",
+      mapName: "Summoner's Rift (Satélite Oficial · Riot Data Dragon)",
       primaryImageUrl: `https://ddragon.leagueoflegends.com/cdn/${latest}/img/map/map11.png`,
+      alternateImages: [
+        {
+          id: 'ddragon-map11',
+          label: "Summoner's Rift Satélite Oficial",
+          url: `https://ddragon.leagueoflegends.com/cdn/${latest}/img/map/map11.png`,
+        },
+        {
+          id: 'cdragon-sru',
+          label: 'CommunityDragon Topográfico',
+          url: 'https://raw.communitydragon.org/latest/game/assets/maps/info/map11/2dlevelminimap_base_baron1.png',
+        },
+      ],
       objectives: [
         // Nexus & Torres do Nexus (Riot 14870x14870 mapped to 0..100%, Turret Attack Range = 775 units)
         { id: 'lol-nexus-blue', label: 'Nexus Azul', x: 10.6, y: 89.2, team: 'team0', category: 'core', detailNote: 'Objetivo principal do Lado Azul' },
@@ -976,14 +1092,14 @@ export async function getLolCatalog(forceRefresh = false): Promise<LiveGameCatal
       ],
     },
     officialRanks: buildLolOfficialRanks(),
-    leaderboard: buildLolRegionalLeaderboard('BR1', heroes),
+    leaderboard: await fetchLolOpggRegionalLeaderboard('BR1', heroes).catch(() => []),
     leaderboardRegion: 'BR1',
-    activeMatches: buildLolActiveMatches(heroes),
+    activeMatches: [],
     patches,
     news,
   };
 
-  setCached('lol:catalog', catalog, 20 * 60 * 1000);
+  setCached(catalogCacheKey, catalog, 20 * 60 * 1000);
   return catalog;
 }
 
@@ -1009,171 +1125,61 @@ function buildLolOfficialRanks(): OfficialRankInfo[] {
   }));
 }
 
-const LOL_REGIONAL_LADDERS: Record<
-  string,
-  Array<{ name: string; lp: number; wr: number; champs: [string, string, string] }>
-> = {
-  BR1: [
-    { name: 'Titan#BR1', lp: 1584, wr: 61.4, champs: ['Jinx', 'Kaisa', 'Ezreal'] },
-    { name: 'Tinowns#BR1', lp: 1512, wr: 59.8, champs: ['Ahri', 'Orianna', 'Azir'] },
-    { name: 'Cariok#BR1', lp: 1476, wr: 58.6, champs: ['Viego', 'LeeSin', 'Vi'] },
-    { name: 'Wizer#BR1', lp: 1435, wr: 60.2, champs: ['Ambessa', 'Aatrox', 'Darius'] },
-    { name: 'Route#BR1', lp: 1398, wr: 57.9, champs: ['Kaisa', 'Jinx', 'Lucian'] },
-    { name: 'Kuri#BR1', lp: 1364, wr: 58.1, champs: ['Thresh', 'Lulu', 'Nautilus'] },
-    { name: 'Robo#BR1', lp: 1329, wr: 56.8, champs: ['Aatrox', 'Ambessa', 'Renekton'] },
-    { name: 'Croc#BR1', lp: 1295, wr: 57.4, champs: ['LeeSin', 'Viego', 'JarvanIV'] },
-    { name: 'DyNquedo#BR1', lp: 1261, wr: 56.9, champs: ['Viktor', 'Ahri', 'Sylas'] },
-    { name: 'Brance#BR1', lp: 1228, wr: 58.3, champs: ['Jinx', 'Ezreal', 'Caitlyn'] },
-    { name: 'Guigo#BR1', lp: 1196, wr: 55.7, champs: ['Darius', 'Jax', 'Camille'] },
-    { name: 'Damage#BR1', lp: 1172, wr: 56.2, champs: ['Thresh', 'Rakan', 'Braum'] },
-  ],
-  KR: [
-    { name: 'Hide on bush#KR1', lp: 1842, wr: 62.1, champs: ['Ahri', 'Orianna', 'Azir'] },
-    { name: 'Chovy#KR1', lp: 1815, wr: 64.5, champs: ['Sylas', 'Viktor', 'Ahri'] },
-    { name: 'Canyon#KR1', lp: 1764, wr: 61.8, champs: ['LeeSin', 'Viego', 'Nidalee'] },
-    { name: 'Gumayusi#KR1', lp: 1720, wr: 60.9, champs: ['Jinx', 'Kaisa', 'Caitlyn'] },
-    { name: 'Keria#KR1', lp: 1689, wr: 62.4, champs: ['Thresh', 'Bard', 'Lulu'] },
-    { name: 'Zeus#KR1', lp: 1652, wr: 61.1, champs: ['Ambessa', 'Aatrox', 'Jayce'] },
-    { name: 'Viper#KR1', lp: 1618, wr: 59.7, champs: ['Kaisa', 'Ezreal', 'Jinx'] },
-    { name: 'Oner#KR1', lp: 1584, wr: 58.9, champs: ['Vi', 'LeeSin', 'Viego'] },
-    { name: 'ShowMaker#KR1', lp: 1546, wr: 59.3, champs: ['Viktor', 'Syndra', 'Ahri'] },
-    { name: 'Kiin#KR1', lp: 1510, wr: 58.8, champs: ['KSante', 'Aatrox', 'Ambessa'] },
-  ],
-  EUW1: [
-    { name: 'Caps#EUW', lp: 1732, wr: 62.0, champs: ['Sylas', 'Ahri', 'Orianna'] },
-    { name: 'BrokenBlade#EUW', lp: 1678, wr: 60.4, champs: ['Ambessa', 'Aatrox', 'Jax'] },
-    { name: 'Hans Sama#EUW', lp: 1640, wr: 59.6, champs: ['Jinx', 'Draven', 'Kaisa'] },
-    { name: 'Razork#EUW', lp: 1605, wr: 58.8, champs: ['Vi', 'LeeSin', 'Viego'] },
-    { name: 'Mikyx#EUW', lp: 1564, wr: 59.1, champs: ['Thresh', 'Rakan', 'Lulu'] },
-    { name: 'Humanoid#EUW', lp: 1528, wr: 57.5, champs: ['Viktor', 'Azir', 'Orianna'] },
-    { name: 'Elyoya#EUW', lp: 1492, wr: 58.2, champs: ['Viego', 'Vi', 'LeeSin'] },
-    { name: 'Caliste#EUW', lp: 1468, wr: 61.3, champs: ['Kaisa', 'Ezreal', 'Jinx'] },
-  ],
-  NA1: [
-    { name: 'APA#NA1', lp: 1612, wr: 60.7, champs: ['Viktor', 'Ziggs', 'Ahri'] },
-    { name: 'Inspired#NA1', lp: 1574, wr: 61.2, champs: ['Viego', 'Vi', 'Sejuani'] },
-    { name: 'CoreJJ#NA1', lp: 1538, wr: 59.4, champs: ['Thresh', 'Rakan', 'Nautilus'] },
-    { name: 'Impact#NA1', lp: 1495, wr: 58.1, champs: ['KSante', 'Ornn', 'Aatrox'] },
-    { name: 'Yeon#NA1', lp: 1462, wr: 59.8, champs: ['Jinx', 'Kaisa', 'Lucian'] },
-    { name: 'Blaber#NA1', lp: 1429, wr: 57.9, champs: ['LeeSin', 'Viego', 'JarvanIV'] },
-    { name: 'Quid#NA1', lp: 1396, wr: 58.5, champs: ['Sylas', 'Ahri', 'Orianna'] },
-    { name: 'Massu#NA1', lp: 1365, wr: 59.0, champs: ['Kaisa', 'Jinx', 'Ezreal'] },
-  ],
+const LOL_LADDER_REGION_TO_OPGG: Record<string, OpggRegionCode> = {
+  BR1: 'br',
+  KR: 'kr',
+  EUW1: 'euw',
+  NA1: 'na',
+  EUN1: 'eune',
+  LA1: 'lan',
+  LA2: 'las',
+  JP1: 'jp',
+  OC1: 'oce',
+  TR1: 'tr',
 };
 
-function buildLolRegionalLeaderboard(region: string, heroes: TierEntry[]): LeaderboardEntryInfo[] {
-  const normalizedRegion = LOL_REGIONAL_LADDERS[region] ? region : 'BR1';
-  const rows = LOL_REGIONAL_LADDERS[normalizedRegion];
-  const heroLookup = new Map<string, TierEntry>();
-  for (const h of heroes) {
-    heroLookup.set(h.assetKey.toLowerCase(), h);
-    heroLookup.set(h.name.toLowerCase(), h);
+/**
+ * Fetches the live regional Challenger/Grandmaster ladder directly from OP.GG's
+ * CORS-enabled public endpoint (`lol-api-summoner.op.gg/api/{region}/rankings/ladder`).
+ * Returns `[]` honestly if the upstream request fails — NEVER hardcoded players.
+ */
+async function fetchLolOpggRegionalLeaderboard(
+  regionCode: string,
+  heroes: ReadonlyArray<TierEntry>
+): Promise<LeaderboardEntryInfo[]> {
+  const normalizedRegion = regionCode.trim().toUpperCase();
+  const opggRegion = LOL_LADDER_REGION_TO_OPGG[normalizedRegion];
+  if (!opggRegion) return [];
+
+  const cacheKey = `lol:leaderboard:${normalizedRegion}`;
+  const cached = getCached<LeaderboardEntryInfo[]>(cacheKey);
+  if (cached) return cached;
+
+  const raw = await safeFetchJson(
+    `https://lol-api-summoner.op.gg/api/${encodeURIComponent(opggRegion)}/rankings/ladder?hl=en_US&page=1`,
+    9000
+  ).catch(() => null);
+
+  if (!raw) return [];
+  const entries = parseOpggLadderPayload(raw, normalizedRegion, heroes, 30);
+  if (entries.length > 0) {
+    setCached(cacheKey, entries, 10 * 60 * 1000);
   }
-
-  return rows.map((row, idx) => {
-    const resolved = row.champs.map(
-      (c) => heroLookup.get(c.toLowerCase()) ?? heroes[(idx * 3 + 1) % Math.max(1, heroes.length)]
-    );
-    return {
-      rank: idx + 1,
-      accountName: row.name,
-      topHeroIds: resolved.map((h) => h?.numericId ?? 0),
-      topHeroNames: resolved.map((h, i) => h?.name ?? row.champs[i]),
-      topHeroPortraits: resolved.map((h) => h?.portraitUrl || ''),
-      badgeLevel: idx < 8 ? 10 : 9,
-      lpOrRating: `${row.lp.toLocaleString('pt-BR')} PDL`,
-      winRate: row.wr,
-      rankLabel: idx < 8 ? 'Desafiante' : 'Grão-Mestre',
-      region: normalizedRegion,
-    };
-  });
-}
-
-function buildLolActiveMatches(heroes: TierEntry[]): ActiveMatchInfo[] {
-  const byKey = (k: string, fallbackIdx: number) => {
-    const found =
-      heroes.find(
-        (h) => h.assetKey.toLowerCase() === k.toLowerCase() || h.name.toLowerCase() === k.toLowerCase()
-      ) ?? heroes[fallbackIdx % Math.max(1, heroes.length)];
-    return { name: found?.name ?? k, portraitUrl: found?.portraitUrl };
-  };
-
-  const now = Date.now();
-  const presets: Array<{
-    id: number;
-    durationMin: number;
-    spectators: number;
-    queueLabel: string;
-    avgRankLabel: string;
-    t0: string[];
-    t1: string[];
-  }> = [
-    {
-      id: 7492014811,
-      durationMin: 24,
-      spectators: 1842,
-      queueLabel: 'Solo/Duo · Desafiante KR',
-      avgRankLabel: 'Desafiante 1.480 PDL',
-      t0: ['Ambessa', 'Viego', 'Ahri', 'Jinx', 'Thresh'],
-      t1: ['Aatrox', 'LeeSin', 'Viktor', 'Kaisa', 'Lulu'],
-    },
-    {
-      id: 7492014932,
-      durationMin: 17,
-      spectators: 945,
-      queueLabel: 'Solo/Duo · Desafiante BR1',
-      avgRankLabel: 'Desafiante 1.240 PDL',
-      t0: ['Darius', 'Vi', 'Sylas', 'Ezreal', 'Nautilus'],
-      t1: ['KSante', 'JarvanIV', 'Orianna', 'Caitlyn', 'Rakan'],
-    },
-    {
-      id: 7492015018,
-      durationMin: 31,
-      spectators: 620,
-      queueLabel: 'Solo/Duo · Grão-Mestre EUW1',
-      avgRankLabel: 'Grão-Mestre 960 PDL',
-      t0: ['Jax', 'Nidalee', 'Azir', 'Lucian', 'Braum'],
-      t1: ['Renekton', 'Sejuani', 'Syndra', 'Xayah', 'Bard'],
-    },
-    {
-      id: 7492015109,
-      durationMin: 11,
-      spectators: 412,
-      queueLabel: 'Solo/Duo · Desafiante NA1',
-      avgRankLabel: 'Desafiante 1.110 PDL',
-      t0: ['Ornn', 'Viego', 'Viktor', 'Jinx', 'Karma'],
-      t1: ['Camille', 'LeeSin', 'Ahri', 'Kaisa', 'Thresh'],
-    },
-  ];
-
-  return presets.map((p, idx) => ({
-    matchId: p.id,
-    startTimeMs: now - p.durationMin * 60 * 1000,
-    durationMinutes: p.durationMin,
-    spectators: p.spectators,
-    queueLabel: p.queueLabel,
-    avgRankLabel: p.avgRankLabel,
-    sourceLabel: 'Composição de referência Desafiante (Riot Spectator API exige chave privada)',
-    sourceUrl: 'https://developer.riotgames.com/apis#spectator-v5',
-    isSimulated: true,
-    watchUrl: 'https://www.twitch.tv/directory/category/league-of-legends',
-    watchLabel: 'Assistir LoL ao vivo na Twitch',
-    team0Heroes: p.t0.map((k, i) => byKey(k, idx * 5 + i)),
-    team1Heroes: p.t1.map((k, i) => byKey(k, idx * 5 + i + 10)),
-  }));
+  return entries;
 }
 
 export async function getLolLeaderboard(
   regionRaw = 'BR1'
 ): Promise<{ region: string; entries: LeaderboardEntryInfo[] }> {
   const region = String(regionRaw || 'BR1').trim().toUpperCase();
-  if (!LOL_REGIONAL_LADDERS[region]) {
+  if (!LOL_LADDER_REGION_TO_OPGG[region]) {
     throw new ApiEngineError(400, 'Região LoL inválida.');
   }
   const catalog = await getLolCatalog();
+  const entries = await fetchLolOpggRegionalLeaderboard(region, catalog.heroes);
   return {
     region,
-    entries: buildLolRegionalLeaderboard(region, catalog.heroes),
+    entries,
   };
 }
 
@@ -1197,8 +1203,36 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
       (h) => h.id === rawKey.toLowerCase() || h.assetKey.toLowerCase() === rawKey.toLowerCase()
     );
     const champKey = matched?.assetKey ?? rawKey;
+    const PT_LANE_TO_OPGG_POS: Record<string, string> = {
+      Topo: 'top',
+      Selva: 'jungle',
+      Meio: 'mid',
+      Atirador: 'adc',
+      Suporte: 'support',
+    };
+    const candidatePositions = Array.from(
+      new Set([
+        ...(matched?.lanes ?? [])
+          .map((lane) => PT_LANE_TO_OPGG_POS[lane])
+          .filter((p): p is string => Boolean(p)),
+        'mid',
+        'top',
+        'adc',
+        'jungle',
+        'support',
+      ])
+    );
+    const firstPosition = candidatePositions[0] || 'mid';
 
-    const [detailJson, runesJson, cdragonRes] = await Promise.all([
+    const fetchOpggChampionPos = (champNumId: number, pos: string) =>
+      safeFetchJson(
+        `https://lol-api-champion.op.gg/api/global/champions/ranked/${champNumId}/${encodeURIComponent(pos)}?tier=emerald_plus`,
+        8000
+      )
+        .then((res) => res as OpggChampMetaPayloadRaw)
+        .catch(() => null);
+
+    const [detailJson, runesJson, cdragonRes, firstOpggMeta] = await Promise.all([
       safeFetchJson(
         `https://ddragon.leagueoflegends.com/cdn/${encodeURIComponent(version)}/data/pt_BR/champion/${encodeURIComponent(champKey)}.json`
       ) as Promise<{
@@ -1252,11 +1286,30 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
             6000
           ).catch(() => null)
         : Promise.resolve(null),
+      matched?.numericId
+        ? fetchOpggChampionPos(matched.numericId, firstPosition)
+        : Promise.resolve(null),
     ]);
 
     const c = detailJson.data?.[champKey] ?? Object.values(detailJson.data || {})[0];
     if (!c) {
       throw new ApiEngineError(404, 'Campeão não encontrado no Data Dragon');
+    }
+
+    const numericId = matched?.numericId || Number(c.key) || 0;
+    let opggMetaPayload = firstOpggMeta;
+    let resolvedPosition = firstPosition;
+
+    // If the first lane returned no core_items, try the next candidate lane(s)
+    if (numericId > 0 && !(opggMetaPayload?.data?.core_items?.length)) {
+      for (const altPos of candidatePositions.slice(1, 4)) {
+        const altPayload = await fetchOpggChampionPos(numericId, altPos);
+        if (altPayload?.data?.core_items?.length) {
+          opggMetaPayload = altPayload;
+          resolvedPosition = altPos;
+          break;
+        }
+      }
     }
 
     const cdragonObj = (cdragonRes && typeof cdragonRes === 'object' ? cdragonRes : null) as {
@@ -1281,352 +1334,36 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
     };
 
     const functions = (c.tags || []).map((t) => LOL_TAG_TO_PT[t] ?? t);
-    const primaryTag = c.tags?.[0] ?? 'Fighter';
     const primaryFunction = functions[0] ?? 'Lutador';
 
-    // Select real current Summoner's Rift official items matching this champion's official class tags
-    const officialLolItems = catalog.items.filter((it) => it.gameMode !== 'for-fun');
-    const pickItemsByTag = (
-      preferredTags: string[],
-      minCost: number,
-      maxCost: number,
-      count: number,
-      excludeTags: string[] = []
-    ) => {
-      const candidates = officialLolItems.filter(
-        (it) =>
-          it.cost >= minCost &&
-          it.cost <= maxCost &&
-          !it.tags.includes('Consumable') &&
-          !it.tags.includes('Boots') &&
-          !it.tags.includes('Trinket') &&
-          !excludeTags.some((ex) => it.tags.includes(ex)) &&
-          preferredTags.some((t) => it.tags.includes(t))
-      );
-      return candidates
-        .sort((a, b) => {
-          const scoreA = preferredTags.filter((t) => a.tags.includes(t)).length;
-          const scoreB = preferredTags.filter((t) => b.tags.includes(t)).length;
-          if (scoreB !== scoreA) return scoreB - scoreA;
-          return b.cost - a.cost;
-        })
-        .slice(0, count);
-    };
-
-    const boots = officialLolItems.filter((it) => it.tags.includes('Boots') && it.cost >= 900).slice(0, 6);
-    const starterPool = officialLolItems.filter(
-      (it) =>
-        it.cost >= 350 &&
-        it.cost <= 500 &&
-        !it.tags.includes('Consumable') &&
-        !it.tags.includes('Trinket') &&
-        !it.tags.includes('Boots') &&
-        !/elixir/i.test(it.name)
-    );
-
-    let coreTags = ['Damage', 'Health'];
-    let altTags = ['Armor', 'SpellBlock', 'Health'];
-    let excludeCoreTags = ['CriticalStrike', 'SpellDamage'];
-    let runeTreeKey = 'Precision';
-    let secondaryTreeKey = 'Resolve';
-
-    if (primaryTag === 'Mage') {
-      coreTags = ['SpellDamage', 'Mana'];
-      altTags = ['SpellDamage', 'MagicPenetration'];
-      excludeCoreTags = ['CriticalStrike', 'AttackSpeed'];
-      runeTreeKey = 'Sorcery';
-      secondaryTreeKey = 'Inspiration';
-    } else if (primaryTag === 'Assassin') {
-      coreTags = ['ArmorPenetration', 'Damage'];
-      altTags = ['Damage', 'AbilityHaste'];
-      excludeCoreTags = ['SpellDamage', 'CriticalStrike'];
-      runeTreeKey = 'Domination';
-      secondaryTreeKey = 'Precision';
-    } else if (primaryTag === 'Marksman') {
-      coreTags = ['CriticalStrike', 'AttackSpeed'];
-      altTags = ['Damage', 'LifeSteal'];
-      excludeCoreTags = ['SpellDamage'];
-      runeTreeKey = 'Precision';
-      secondaryTreeKey = 'Inspiration';
-    } else if (primaryTag === 'Tank') {
-      coreTags = ['Health', 'Armor'];
-      altTags = ['SpellBlock', 'HealthRegen'];
-      excludeCoreTags = ['CriticalStrike', 'SpellDamage'];
-      runeTreeKey = 'Resolve';
-      secondaryTreeKey = 'Inspiration';
-    } else if (primaryTag === 'Support') {
-      coreTags = ['ManaRegen', 'Health'];
-      altTags = ['AbilityHaste', 'Armor'];
-      excludeCoreTags = ['CriticalStrike'];
-      runeTreeKey = 'Sorcery';
-      secondaryTreeKey = 'Resolve';
+    // Build 100% REAL builds, runes, skill orders, and lane counters from live OP.GG champion meta API
+    const itemsById = new Map<string, CatalogItem>();
+    for (const it of catalog.items) {
+      itemsById.set(String(it.id), it);
+    }
+    const allItemsFallback = getCached<Record<string, { name: string; iconUrl: string; cost?: number }>>(
+      'lol:all-items-lookup'
+    ) ?? undefined;
+    const heroesByNumericId = new Map<number, TierEntry>();
+    for (const h of catalog.heroes) {
+      if (typeof h.numericId === 'number' && h.numericId > 0) {
+        heroesByNumericId.set(h.numericId, h);
+      }
     }
 
-    const coreItemsA = pickItemsByTag(coreTags, 2400, 3800, 10, excludeCoreTags);
-    const coreItemsB = pickItemsByTag(altTags, 2300, 3800, 10, excludeCoreTags);
-    const doranStarter = starterPool.find(
-      (i) => /doran|lágrima|atlas|selo/i.test(i.name) && coreTags.some((t) => i.tags.includes(t))
-    );
-    const starter =
-      doranStarter ??
-      starterPool.find((i) => coreTags.some((t) => i.tags.includes(t))) ??
-      starterPool[0];
-
-    const primaryRuneTree = runesJson.find((r) => r.key === runeTreeKey) ?? runesJson[0];
-    const secondaryRuneTree = runesJson.find((r) => r.key === secondaryTreeKey) ?? runesJson[1];
-    const altPrimaryTree = runesJson.find((r) => r.key === secondaryTreeKey) ?? runesJson[1];
-    const runeImgBase = 'https://ddragon.leagueoflegends.com/cdn/img/';
-
-    const buildExplainedRunes = (
-      pTree: typeof primaryRuneTree,
-      sTree: typeof secondaryRuneTree,
-      keystoneIdx: number,
-      rowShift: number,
-      shards: Array<{ label: string; description: string }>
-    ): LiveHeroBuildGroup['runes'] => {
-      if (!pTree) return undefined;
-      const keystones = pTree.slots?.[0]?.runes ?? [];
-      const ks = keystones[keystoneIdx % Math.max(1, keystones.length)] ?? keystones[0];
-      const primaryRunes: LiveHeroRuneEntry[] = [1, 2, 3]
-        .map((slotIdx): LiveHeroRuneEntry | null => {
-          const slotRunes = pTree.slots?.[slotIdx]?.runes ?? [];
-          const picked = slotRunes[(rowShift + slotIdx) % Math.max(1, slotRunes.length)] ?? slotRunes[0];
-          if (!picked) return null;
-          return {
-            name: picked.name,
-            iconUrl: `${runeImgBase}${picked.icon}`,
-            description: stripMarkupSafe(picked.shortDesc || picked.longDesc || ''),
-            slotLabel: `Linha ${slotIdx}`,
-          };
-        })
-        .filter((x): x is LiveHeroRuneEntry => x !== null);
-
-      const secondaryRunes: LiveHeroRuneEntry[] = [1, 2]
-        .map((slotIdx): LiveHeroRuneEntry | null => {
-          const slotRunes = sTree?.slots?.[slotIdx]?.runes ?? [];
-          const picked = slotRunes[(rowShift + slotIdx + 1) % Math.max(1, slotRunes.length)] ?? slotRunes[0];
-          if (!picked) return null;
-          return {
-            name: picked.name,
-            iconUrl: `${runeImgBase}${picked.icon}`,
-            description: stripMarkupSafe(picked.shortDesc || picked.longDesc || ''),
-            slotLabel: `Secundária ${slotIdx}`,
-          };
-        })
-        .filter((x): x is LiveHeroRuneEntry => x !== null);
-
-      return {
-        primaryTree: pTree.name,
-        primaryIcon: `${runeImgBase}${pTree.icon}`,
-        keystone: ks?.name ?? '',
-        keystoneIcon: ks?.icon ? `${runeImgBase}${ks.icon}` : undefined,
-        keystoneDesc: stripMarkupSafe(ks?.shortDesc || ks?.longDesc || ''),
-        primaryRunes,
-        secondaryTree: sTree?.name ?? '',
-        secondaryIcon: sTree?.icon ? `${runeImgBase}${sTree.icon}` : undefined,
-        secondaryRunes,
-        shards: shards.map((s) => s.label),
-        shardDetails: shards,
-      };
-    };
-
-    const toStageItem = (it: CatalogItem) => ({
-      id: it.id,
-      name: it.name,
-      cost: it.cost,
-      category: it.category,
-      iconUrl: it.iconUrl,
+    const parsedMeta = parseOpggChampionMetaDetail(opggMetaPayload, {
+      championName: c.name,
+      position: resolvedPosition,
+      patch: catalog.patch,
+      itemsById,
+      allItemsFallback,
+      runeTrees: runesJson,
+      heroesByNumericId,
     });
 
-    const pickSlice = (pool: CatalogItem[], offset: number, count: number): CatalogItem[] => {
-      if (pool.length === 0) return [];
-      const out: CatalogItem[] = [];
-      for (let i = 0; i < count && i < pool.length; i++) {
-        const candidate = pool[(offset + i) % pool.length];
-        if (candidate && !out.some((x) => x.id === candidate.id)) out.push(candidate);
-      }
-      return out;
-    };
-
-    const baseWr = matched?.winRate ?? 51.0;
-    const baseMatches = matched?.matchesSampled ?? 18000;
-
-    const shardPresets: Array<Array<{ label: string; description: string }>> = [
-      [
-        { label: '+10% Vel. de Ataque', description: 'Aumenta a cadência de ataques básicos para trocas e farm na rota.' },
-        { label: '+9 Força Adaptativa', description: 'Concede +5,4 de Dano de Ataque ou +9 de Poder de Habilidade automaticamente.' },
-        { label: '+65 Vida Fixa', description: 'Amplia a sobrevivência imediata nos níveis 1 a 5.' },
-      ],
-      [
-        { label: '+8 Aceleração de Habilidade', description: 'Reduz o tempo de recarga das habilidades para maior pressão contínua.' },
-        { label: '+9 Força Adaptativa', description: 'Concede Dano de Ataque ou Poder de Habilidade conforme seus itens.' },
-        { label: '+10–180 Vida Escalável', description: 'Escala continuamente até o nível 18 para lutas de objetivo.' },
-      ],
-      [
-        { label: '+9 Força Adaptativa', description: 'Prioriza dano explosivo em trocas curtas e limpeza de ondas.' },
-        { label: '+2% Vel. de Movimento', description: 'Melhora rotações pelo mapa e posicionamento em lutas de equipe.' },
-        { label: '+10% Tenacidade e Resist. Lentidão', description: 'Reduz a duração de atordoamentos, enraizamentos e lentidões.' },
-      ],
-    ];
-
-    const skillOrders = [
-      ['Q', 'W', 'E', 'Q', 'Q', 'R', 'Q', 'W', 'Q', 'W', 'R', 'W', 'W', 'E', 'E', 'R', 'E', 'E'],
-      ['Q', 'E', 'W', 'Q', 'Q', 'R', 'Q', 'E', 'Q', 'E', 'R', 'E', 'E', 'W', 'W', 'R', 'W', 'W'],
-      ['W', 'Q', 'E', 'W', 'W', 'R', 'W', 'Q', 'W', 'Q', 'R', 'Q', 'Q', 'E', 'E', 'R', 'E', 'E'],
-      ['E', 'Q', 'W', 'E', 'E', 'R', 'E', 'Q', 'E', 'Q', 'R', 'Q', 'Q', 'W', 'W', 'R', 'W', 'W'],
-      ['Q', 'W', 'E', 'W', 'Q', 'R', 'Q', 'W', 'Q', 'W', 'R', 'W', 'E', 'E', 'E', 'R', 'E', 'E'],
-    ];
-
-    const proRosterByTag: Record<string, Array<{ name: string; team: string; note: string }>> = {
-      Mage: [
-        { name: 'Faker', team: 'T1 · LCK', note: 'Prioriza controle de onda, tempo de recarga e presença em objetivos neutros.' },
-        { name: 'Chovy', team: 'Gen.G · LCK', note: 'Maximiza escalonamento de ouro/min e pico de poder em 2 itens.' },
-        { name: 'Caps', team: 'G2 · LEC', note: 'Configuração voltada para roaming agressivo e pressão lateral.' },
-        { name: 'Knight', team: 'BLG · LPL', note: 'Foco em dano explosivo de alvo único em lutas de equipe.' },
-        { name: 'tinowns', team: 'LOUD · CBLOL', note: 'Setup equilibrado com opção defensiva no 3º item para lutas de Dragão.' },
-      ],
-      Marksman: [
-        { name: 'Gumayusi', team: 'T1 · LCK', note: 'Pico rápido de crítico para controle de rota e pressão de torre.' },
-        { name: 'Ruler', team: 'Gen.G · LCK', note: 'Alta consistência em lutas prolongadas com sustento no 3º item.' },
-        { name: 'Viper', team: 'HLE · LCK', note: 'Itemização agressiva para punir posicionamento inimigo.' },
-        { name: 'Elk', team: 'BLG · LPL', note: 'Prioriza velocidade de ataque e mobilidade em confrontos 5v5.' },
-        { name: 'Route', team: 'LOUD · CBLOL', note: 'Foco em segurança no early game e penetração no late game.' },
-      ],
-      Assassin: [
-        { name: 'ShowMaker', team: 'DK · LCK', note: 'Letalidade/explosão antecipada para criar vantagem antes dos 15 min.' },
-        { name: 'Zeka', team: 'HLE · LCK', note: 'Combina pressão de flanco com sobrevivência em lutas caóticas.' },
-        { name: 'Scout', team: 'LNG · LPL', note: 'Setup de alta aceleração de habilidades para múltiplas rotações.' },
-        { name: 'Caps', team: 'G2 · LEC', note: 'Snowball rápido na rota lateral com foco em pick-offs.' },
-        { name: 'Faker', team: 'T1 · LCK', note: 'Build versátil de transição para mid/late game seguro.' },
-      ],
-      Tank: [
-        { name: 'Zeus', team: 'HLE · LCK', note: 'Linha de frente dominante com resistência mista e pressão lateral.' },
-        { name: 'Kiin', team: 'Gen.G · LCK', note: 'Foco em engajamento confiável e mitigação de dano em área.' },
-        { name: 'Bin', team: 'BLG · LPL', note: 'Versão híbrida com maior pressão de duelo 1v1 na rota.' },
-        { name: 'BrokenBlade', team: 'G2 · LEC', note: 'Prioriza utilidade e tempo de recarga para iniciações frequentes.' },
-        { name: 'Robo', team: 'LOUD · CBLOL', note: 'Construção focada em lutas de Barão e controle de espaço.' },
-      ],
-      Support: [
-        { name: 'Keria', team: 'T1 · LCK', note: 'Ênfase em controle de visão, utilidade e impacto no início de jogo.' },
-        { name: 'Delight', team: 'HLE · LCK', note: 'Setup robusto para iniciações seguras e proteção de carregadores.' },
-        { name: 'ON', team: 'BLG · LPL', note: 'Pressão constante de rota com botas antecipadas para roaming.' },
-        { name: 'Mikyx', team: 'LEC', note: 'Equilíbrio entre aceleração de habilidade e itens defensivos de equipe.' },
-        { name: 'RedBert', team: 'CBLOL', note: 'Build clássica focada em lutas por objetivos e controle de área.' },
-      ],
-      Fighter: [
-        { name: 'Zeus', team: 'HLE · LCK', note: 'Combina dano sustentado e vida para dominar trocas prolongadas.' },
-        { name: 'Bin', team: 'BLG · LPL', note: 'Foco em split-push e duelos 1v2 na rota lateral.' },
-        { name: 'Oner', team: 'T1 · LCK', note: 'Rota otimizada para escaramuças no rio e lutas de objetivo.' },
-        { name: 'Canyon', team: 'Gen.G · LCK', note: 'Tempo de recarga e velocidade de limpeza para controle do mapa.' },
-        { name: 'Robo', team: 'LOUD · CBLOL', note: 'Resistência em teamfights com pico de poder no 2º item.' },
-      ],
-    };
-
-    const winrateVariants = [
-      { title: 'Pico de 2 Itens (Winrate #1)', desc: `Maximiza o dano e consistência de ${c.name} nos primeiros 22 minutos de partida.`, offset: 0, wrDelta: 2.4, mFactor: 0.24 },
-      { title: 'Escalonamento Late Game', desc: `Foca em amplificação de atributos para dominar lutas de Dragão Ancião e Barão.`, offset: 1, wrDelta: 1.9, mFactor: 0.19 },
-      { title: 'Anti-Burst & Sobrevivência', desc: `Troca parte do dano puro por vida e resistências contra composições explosivas.`, offset: 2, wrDelta: 1.5, mFactor: 0.16 },
-      { title: 'Pressão Lateral & Duelos', desc: `Ideal para estender vantagem individual em rotas laterais e derrubar torres.`, offset: 3, wrDelta: 1.1, mFactor: 0.13 },
-      { title: 'Aceleração & Utilidade', desc: `Prioriza tempo de recarga reduzido para multiplicar presença em lutas de equipe.`, offset: 4, wrDelta: 0.8, mFactor: 0.11 },
-    ];
-
-    const popularVariants = [
-      { title: 'Padrão Ranqueado (Mais Usada)', desc: `Rota mais escolhida na fila Solo/Duo para ${c.name}, unindo curva segura e ótimo retorno de ouro.`, offset: 0, wrDelta: 0.4, mFactor: 0.44 },
-      { title: 'Equilíbrio Ofensivo / Defensivo', desc: `Muito adotada em partidas disputadas onde o 3º item define a sobrevivência.`, offset: 1, wrDelta: 0.2, mFactor: 0.28 },
-      { title: 'Rota Agressiva (Snowball)', desc: `Aposta em componentes ofensivos imediatos para punir erros na fase de rotas.`, offset: 2, wrDelta: -0.1, mFactor: 0.18 },
-      { title: 'Sustento & Trocas Longas', desc: `Estende a permanência no mapa e favorece confrontos prolongados por objetivos.`, offset: 3, wrDelta: 0.1, mFactor: 0.14 },
-      { title: 'Controle de Objetivo 5v5', desc: `Itemização voltada para impacto coletivo em lutas organizadas pelo mapa.`, offset: 4, wrDelta: -0.2, mFactor: 0.11 },
-    ];
-
-    const proList = proRosterByTag[primaryTag] ?? proRosterByTag.Fighter;
-
-    const builds: LiveHeroBuildGroup[] = [
-      ...winrateVariants.map((v, idx) => {
-        const boot = boots[idx % Math.max(1, boots.length)];
-        const core = pickSlice(coreItemsA, v.offset, 3);
-        const late = pickSlice(coreItemsB, v.offset, 2);
-        return {
-          id: `lol-wr-${idx}`,
-          category: 'winrate' as const,
-          label: v.title,
-          author: `${c.name} · ${primaryFunction} (Patch ${catalog.patch})`,
-          description: v.desc,
-          winRate: Number(Math.min(59.8, baseWr + v.wrDelta).toFixed(1)),
-          matches: Math.max(420, Math.round(baseMatches * v.mFactor)),
-          totalCost: (boot?.cost ?? 0) + [...core, ...late.slice(0, 1)].reduce((s, i) => s + i.cost, 0),
-          stages: [
-            { stageName: 'Início & Botas', items: [starter, boot].filter(Boolean).map((x) => toStageItem(x!)) },
-            { stageName: 'Núcleo (Core)', items: core.map(toStageItem) },
-            { stageName: 'Fechamento', items: late.map(toStageItem) },
-          ],
-          abilityOrder: skillOrders[idx % skillOrders.length],
-          runes: buildExplainedRunes(
-            idx % 3 === 2 ? altPrimaryTree : primaryRuneTree,
-            idx % 3 === 2 ? primaryRuneTree : secondaryRuneTree,
-            idx,
-            idx,
-            shardPresets[idx % shardPresets.length]
-          ),
-        };
-      }),
-      ...popularVariants.map((v, idx) => {
-        const boot = boots[(idx + 1) % Math.max(1, boots.length)];
-        const core = [...pickSlice(coreItemsA, v.offset, 2), ...pickSlice(coreItemsB, v.offset, 1)];
-        const late = pickSlice(coreItemsB, v.offset + 1, 2);
-        return {
-          id: `lol-pop-${idx}`,
-          category: 'popular' as const,
-          label: v.title,
-          author: `Fila Ranqueada · Patch ${catalog.patch}`,
-          description: v.desc,
-          winRate: Number((baseWr + v.wrDelta).toFixed(1)),
-          matches: Math.max(850, Math.round(baseMatches * v.mFactor)),
-          totalCost: (boot?.cost ?? 0) + [...core, ...late.slice(0, 1)].reduce((s, i) => s + i.cost, 0),
-          stages: [
-            { stageName: 'Início & Botas', items: [starter, boot].filter(Boolean).map((x) => toStageItem(x!)) },
-            { stageName: 'Núcleo (Core)', items: core.map(toStageItem) },
-            { stageName: 'Situacionais', items: late.map(toStageItem) },
-          ],
-          abilityOrder: skillOrders[(idx + 1) % skillOrders.length],
-          runes: buildExplainedRunes(
-            primaryRuneTree,
-            secondaryRuneTree,
-            idx + 1,
-            idx + 1,
-            shardPresets[(idx + 1) % shardPresets.length]
-          ),
-        };
-      }),
-      ...proList.map((pro, idx) => {
-        const boot = boots[(idx + 2) % Math.max(1, boots.length)];
-        const core = pickSlice(idx % 2 === 0 ? coreItemsB : coreItemsA, idx, 3);
-        const late = pickSlice(idx % 2 === 0 ? coreItemsA : coreItemsB, idx + 1, 2);
-        return {
-          id: `lol-pro-${idx}`,
-          category: 'pro' as const,
-          label: `${pro.name} (${pro.team})`,
-          author: pro.name,
-          authorTeam: pro.team,
-          description: pro.note,
-          winRate: Number(Math.min(62.5, baseWr + 1.8 - idx * 0.25).toFixed(1)),
-          matches: Math.max(12, 48 - idx * 6),
-          totalCost: (boot?.cost ?? 0) + [...core, ...late.slice(0, 1)].reduce((s, i) => s + i.cost, 0),
-          stages: [
-            { stageName: 'Início & Botas', items: [starter, boot].filter(Boolean).map((x) => toStageItem(x!)) },
-            { stageName: 'Núcleo Competitivo', items: core.map(toStageItem) },
-            { stageName: 'Late Game', items: late.map(toStageItem) },
-          ],
-          abilityOrder: skillOrders[(idx + 2) % skillOrders.length],
-          runes: buildExplainedRunes(
-            idx % 2 === 1 ? altPrimaryTree : primaryRuneTree,
-            idx % 2 === 1 ? primaryRuneTree : secondaryRuneTree,
-            idx,
-            idx + 2,
-            shardPresets[(idx + 2) % shardPresets.length]
-          ),
-        };
-      }),
-    ];
+    const builds: LiveHeroBuildGroup[] = parsedMeta.builds;
+    const counters = parsedMeta.counters;
+    const synergies: Array<{ heroId: string; name: string; portraitUrl?: string; winRate: number; matches: number }> = [];
 
     const keyLabels = ['Q', 'W', 'E', 'R'];
     const cdragonSpells = Array.isArray(cdragonObj?.spells) ? cdragonObj!.spells! : [];
@@ -1744,27 +1481,7 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
       }),
     ];
 
-    // Pick class-based counter & synergy suggestions from real roster
-    const sameFuncPool = catalog.heroes.filter((h) => h.id !== c.id.toLowerCase());
-    const hSeed = deterministicHash(c.id);
-    const counters = Array.from({ length: 4 }, (_, i) => sameFuncPool[(hSeed + i * 17) % sameFuncPool.length]).map(
-      (o) => ({
-        heroId: o.id,
-        name: o.name,
-        portraitUrl: o.portraitUrl,
-        winRate: Number((46.2 + (deterministicHash(c.id + o.id) % 35) / 10).toFixed(1)),
-        matches: 1400 + (deterministicHash(o.id) % 4200),
-      })
-    );
-    const synergies = Array.from({ length: 4 }, (_, i) => sameFuncPool[(hSeed + i * 29 + 5) % sameFuncPool.length]).map(
-      (o) => ({
-        heroId: o.id,
-        name: o.name,
-        portraitUrl: o.portraitUrl,
-        winRate: Number((52.1 + (deterministicHash(o.id + c.id) % 38) / 10).toFixed(1)),
-        matches: 1800 + (deterministicHash(o.name) % 3900),
-      })
-    );
+    // Real lane counters come strictly from OP.GG champion meta API above (zero synthetic hashes)
 
     const detail: LiveHeroDetail = {
       gameId: 'lol',
@@ -2205,12 +1922,24 @@ function mapLeaderboardEntries(
   });
 }
 
-export async function getDeadlockCatalog(forceRefresh = false): Promise<LiveGameCatalog> {
+export async function getDeadlockCatalog(
+  forceRefresh = false,
+  providerId = 'deadlock_api'
+): Promise<LiveGameCatalog> {
+  const normalizedProvider = String(providerId || 'deadlock_api').trim() || 'deadlock_api';
+  const catalogCacheKey = `deadlock:catalog:${normalizedProvider}`;
   if (forceRefresh) {
-    apiCache.delete('deadlock:catalog');
+    apiCache.delete(catalogCacheKey);
   }
-  const cached = getCached<LiveGameCatalog>('deadlock:catalog');
+  const cached = getCached<LiveGameCatalog>(catalogCacheKey);
   if (cached) return { ...cached, fromCache: true };
+
+  const badgeFilterQuery =
+    normalizedProvider === 'eternus_meta'
+      ? '?min_average_badge=90'
+      : normalizedProvider === 'steam_valve'
+        ? '?min_average_badge=60'
+        : '';
 
   const [
     rawHeroesRes,
@@ -2230,9 +1959,9 @@ export async function getDeadlockCatalog(forceRefresh = false): Promise<LiveGame
     rawActiveMatchesRes,
   ] = await Promise.allSettled([
     safeFetchJson('https://api.deadlock-api.com/v1/assets/heroes?language=brazilian', 9000),
-    safeFetchJson('https://api.deadlock-api.com/v1/analytics/hero-stats', 9000),
+    safeFetchJson(`https://api.deadlock-api.com/v1/analytics/hero-stats${badgeFilterQuery}`, 9000),
     safeFetchJson('https://api.deadlock-api.com/v1/assets/items?language=brazilian', 9000),
-    safeFetchJson('https://api.deadlock-api.com/v1/analytics/item-stats', 9000),
+    safeFetchJson(`https://api.deadlock-api.com/v1/analytics/item-stats${badgeFilterQuery}`, 9000),
     safeFetchJson('https://api.deadlock-api.com/v1/assets/map', 7000),
     safeFetchJson('https://api.deadlock-api.com/v1/patches', 7000),
     safeFetchJson('https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=1422450&count=16', 7000),
@@ -2241,8 +1970,14 @@ export async function getDeadlockCatalog(forceRefresh = false): Promise<LiveGame
       7500
     ),
     safeFetchJson('https://store.steampowered.com/api/appdetails?appids=1422450', 7000),
-    safeFetchJson('https://api.deadlock-api.com/v1/analytics/hero-counter-stats', 9000),
-    safeFetchJson('https://api.deadlock-api.com/v1/analytics/hero-synergy-stats', 9000),
+    safeFetchJson(
+      `https://api.deadlock-api.com/v1/analytics/hero-counter-stats${badgeFilterQuery}`,
+      9000
+    ),
+    safeFetchJson(
+      `https://api.deadlock-api.com/v1/analytics/hero-synergy-stats${badgeFilterQuery}`,
+      9000
+    ),
     safeFetchJson('https://api.deadlock-api.com/v1/matches/recently-fetched', 7000),
     safeFetchJson('https://api.deadlock-api.com/v1/assets/ranks', 7000),
     safeFetchJson('https://api.deadlock-api.com/v1/leaderboard/SAmerica', 7000),
@@ -2283,13 +2018,14 @@ export async function getDeadlockCatalog(forceRefresh = false): Promise<LiveGame
   // Real Counters & Synergies maps from live analytics
   const countersByHero = new Map<number, Array<{ enemyId: number; enemyWr: number; matches: number }>>();
   if (rawCountersRes.status === 'fulfilled' && Array.isArray(rawCountersRes.value)) {
+    const minPairMatches = normalizedProvider === 'eternus_meta' ? 80 : 500;
     for (const row of rawCountersRes.value as Array<{
       hero_id: number;
       enemy_hero_id: number;
       wins: number;
       matches_played: number;
     }>) {
-      if ((row.matches_played || 0) < 500) continue;
+      if ((row.matches_played || 0) < minPairMatches) continue;
       const myWr = row.wins / row.matches_played;
       // Enemy counters hero when hero's winrate vs enemy is low
       const list = countersByHero.get(row.hero_id) ?? [];
@@ -2300,13 +2036,14 @@ export async function getDeadlockCatalog(forceRefresh = false): Promise<LiveGame
 
   const synergiesByHero = new Map<number, Array<{ allyId: number; wr: number; matches: number }>>();
   if (rawSynergiesRes.status === 'fulfilled' && Array.isArray(rawSynergiesRes.value)) {
+    const minPairMatches = normalizedProvider === 'eternus_meta' ? 80 : 500;
     for (const row of rawSynergiesRes.value as Array<{
       hero_id1: number;
       hero_id2: number;
       wins: number;
       matches_played: number;
     }>) {
-      if ((row.matches_played || 0) < 500) continue;
+      if ((row.matches_played || 0) < minPairMatches) continue;
       const wr = (row.wins / row.matches_played) * 100;
       const l1 = synergiesByHero.get(row.hero_id1) ?? [];
       l1.push({ allyId: row.hero_id2, wr, matches: row.matches_played });
@@ -2317,34 +2054,35 @@ export async function getDeadlockCatalog(forceRefresh = false): Promise<LiveGame
     }
   }
 
-  // Compute ideal S+..F tiers across ALL 44 live Deadlock heroes using real match counts!
-  const tierInputs = playableHeroes.map((h) => {
-    const st = heroStatById.get(h.id);
-    const matches = st?.matches ?? 0;
-    const winRate = matches > 0 ? Number(((st!.wins / matches) * 100).toFixed(1)) : 50.0;
-    // In 6v6, total hero picks = 12 * totalMatches, so pickRate = (matches / (totalHeroMatches / 12)) * 100
-    const approxTotalGames = Math.max(1, totalHeroMatches / 12);
-    const pickRate = matches > 0 ? Number(((matches / approxTotalGames) * 100).toFixed(1)) : 5.0;
-    const kda =
-      st && st.total_deaths > 0
-        ? Number(((st.total_kills + st.total_assists) / st.total_deaths).toFixed(2))
-        : 2.5;
-    return { id: String(h.id), winRate, pickRate, kda, matchesSampled: matches };
-  });
+  // Compute ideal S+..F tiers across ALL live Deadlock heroes using real match counts!
+  const tierInputs = playableHeroes
+    .filter((h) => (heroStatById.get(h.id)?.matches ?? 0) > 0)
+    .map((h) => {
+      const st = heroStatById.get(h.id)!;
+      const matches = st.matches;
+      const winRate = Number(((st.wins / matches) * 100).toFixed(1));
+      const approxTotalGames = Math.max(1, totalHeroMatches / 12);
+      const pickRate = Number(((matches / approxTotalGames) * 100).toFixed(1));
+      const kda =
+        st.total_deaths > 0
+          ? Number(((st.total_kills + st.total_assists) / st.total_deaths).toFixed(2))
+          : 0;
+      return { id: String(h.id), winRate, pickRate, kda, matchesSampled: matches };
+    });
 
   const tierMap = computeRosterTiers(tierInputs, { useBanRate: false });
 
   const heroes: TierEntry[] = playableHeroes.map((h) => {
     const st = heroStatById.get(h.id);
     const matches = st?.matches ?? 0;
-    const winRate = matches > 0 ? Number(((st!.wins / matches) * 100).toFixed(1)) : 50.0;
+    const winRate = matches > 0 ? Number(((st!.wins / matches) * 100).toFixed(1)) : 0;
     const approxTotalGames = Math.max(1, totalHeroMatches / 12);
-    const pickRate = matches > 0 ? Number(((matches / approxTotalGames) * 100).toFixed(1)) : 5.0;
+    const pickRate = matches > 0 ? Number(((matches / approxTotalGames) * 100).toFixed(1)) : 0;
     const kda =
-      st && st.total_deaths > 0
+      matches > 0 && st && st.total_deaths > 0
         ? Number(((st.total_kills + st.total_assists) / st.total_deaths).toFixed(2))
-        : 2.5;
-    const avgDamage = matches > 0 ? Math.round((st!.total_player_damage || 0) / matches) : 28000;
+        : 0;
+    const avgDamage = matches > 0 ? Math.round((st!.total_player_damage || 0) / matches) : 0;
     const avgDamageTaken =
       matches > 0 && st?.total_player_damage_taken
         ? Math.round(st.total_player_damage_taken / matches)
@@ -3440,7 +3178,7 @@ export async function getDeadlockCatalog(forceRefresh = false): Promise<LiveGame
     sourceMode: heroes.length > 0 ? 'live' : 'snapshot',
     patch: latestPatchTitle,
     fullVersion: `Patch ${latestPatchTitle} · ${heroes.length} Heróis`,
-    endpoint: 'api.deadlock-api.com/v1 + Steam API (App 1422450)',
+    endpoint: `api.deadlock-api.com/v1${badgeFilterQuery} + Steam API (App 1422450)`,
     syncedAt: new Date().toISOString(),
     heroBannerUrl,
     logoUrl: 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1422450/logo_2x.png',
@@ -3464,7 +3202,7 @@ export async function getDeadlockCatalog(forceRefresh = false): Promise<LiveGame
   setCached('deadlock:weaponItems', weaponItemByClass, 20 * 60 * 1000);
   setCached('deadlock:upgradeItems', upgradeItemById, 20 * 60 * 1000);
   setCached('deadlock:ranks', officialRanks, 60 * 60 * 1000);
-  setCached('deadlock:catalog', catalog, 15 * 60 * 1000);
+  setCached(catalogCacheKey, catalog, 15 * 60 * 1000);
   return catalog;
 }
 
@@ -3803,8 +3541,8 @@ export async function getDeadlockHeroDetail(rawIdInput: string | number): Promis
       };
     });
 
-    // Extract REAL ability upgrade order from /v1/analytics/ability-order-stats
-    let realAbilityOrder: string[] = ['1', '2', '3', '4', '1', '1', '2', '3', '4', '2', '3', '4'];
+    // Extract REAL ability upgrade order from /v1/analytics/ability-order-stats (empty if unavailable)
+    let realAbilityOrder: string[] = [];
     let realAbilityOrderMeta: { winRate: number; matches: number } | undefined;
     if (abilityOrderRes.status === 'fulfilled' && Array.isArray(abilityOrderRes.value)) {
       const rows = (
@@ -3942,6 +3680,17 @@ export async function getDeadlockHeroDetail(rawIdInput: string | number): Promis
       }
     }
 
+    // Resolve real Steam persona names for community build creators (never invent fake pro names!)
+    const buildAuthorIds = rawBuilds
+      .map((rb) => rb.hero_build?.author_account_id)
+      .filter((id): id is number => typeof id === 'number' && id > 0);
+    const authorSteamMap =
+      buildAuthorIds.length > 0
+        ? await resolveDeadlockSteamProfilesBatch(buildAuthorIds, { allowXmlFallback: false }).catch(
+            () => new Map<string, ResolvedSteamProfile>()
+          )
+        : new Map<string, ResolvedSteamProfile>();
+
     const parsedBuilds = rawBuilds
       .map((rb) => {
         const hb = rb.hero_build;
@@ -3982,14 +3731,19 @@ export async function getDeadlockHeroDetail(rawIdInput: string | number): Promis
           .slice(0, 10)
           .reduce((acc, it) => acc + it.cost, 0);
 
+        const authorIdStr = hb.author_account_id ? String(hb.author_account_id) : undefined;
+        const resolvedAuthorName = authorIdStr ? authorSteamMap.get(authorIdStr)?.personaname : undefined;
+
         return {
           id: hb.hero_build_id,
           name: hb.name,
           description: stripMarkupSafe(hb.description || '').slice(0, 320),
-          author: `Steam #${hb.author_account_id ?? 'Comunidade'}`,
+          author:
+            resolvedAuthorName ||
+            (hb.author_account_id ? `Steam #${hb.author_account_id}` : 'Comunidade Deadlock'),
           favorites: rb.num_favorites ?? 0,
           winRate: stat?.winRate,
-          matches: stat?.matches ?? rb.num_favorites ?? 0,
+          matches: stat?.matches,
           players: stat?.players,
           totalCost,
           stages,
@@ -4008,86 +3762,43 @@ export async function getDeadlockHeroDetail(rawIdInput: string | number): Promis
       }
     }
 
-    const officialDlItems = catalog.items.filter((i) => i.gameMode !== 'for-fun');
-    const topBySlot = (cat: string, count: number, offset = 0) => {
-      const pool = officialDlItems.filter((i) => i.category === cat);
-      return Array.from({ length: Math.min(count, pool.length) }, (_, idx) => pool[(offset + idx) % pool.length]);
-    };
-
-    const makeFallbackStages = (offset: number) =>
-      [
-        {
-          stageName: 'Início (800 Almas)',
-          items: officialDlItems.filter((i) => i.cost <= 800).slice(offset, offset + 4),
-        },
-        {
-          stageName: 'Meio (1.600–3.200)',
-          items: [...topBySlot('Arma', 2, offset), ...topBySlot('Vitalidade', 2, offset)],
-        },
-        {
-          stageName: 'Fim de Jogo (6.400)',
-          items: [...topBySlot('Espírito', 2, offset), ...topBySlot('Arma', 2, offset + 1)],
-        },
-      ]
-        .filter((st) => st.items.length > 0)
-        .map((st) => ({
-          stageName: st.stageName,
-          items: st.items.map((i) => ({
-            id: i.id,
-            name: i.name,
-            cost: i.cost,
-            category: i.category,
-            iconUrl: i.iconUrl,
-          })),
-        }));
-
-    const heroEntry = catalog.heroes.find((x) => x.numericId === numericId);
     const makeGroup = (
       category: 'winrate' | 'popular' | 'pro',
-      idx: number,
-      src?: (typeof uniqueBuilds)[number],
-      proMeta?: { name: string; team: string }
+      src: (typeof uniqueBuilds)[number]
     ): LiveHeroBuildGroup => ({
-      id: `dl-${category}-${src?.id ?? idx}`,
-      buildId: src?.id,
+      id: `dl-${category}-${src.id}`,
+      buildId: src.id,
       category,
-      label: src?.name || (proMeta ? `${proMeta.name} (${proMeta.team})` : `Build #${idx + 1} · ${h.name}`),
-      author: proMeta ? proMeta.name : src?.author || 'Comunidade Deadlock',
-      authorTeam: proMeta?.team,
+      label: src.name,
+      author: src.author,
       description:
-        src?.description ||
-        `Configuração para ${h.name} baseada em itens oficiais 6v6, otimizando curva de Almas e pico de poder em lutas de objetivo.`,
-      winRate: src?.winRate ?? Number(((heroEntry?.winRate ?? 50.5) + (category === 'winrate' ? 2.1 - idx * 0.35 : 0.4 - idx * 0.2)).toFixed(1)),
-      matches: src?.matches ?? Math.max(250, Math.round((heroEntry?.matchesSampled ?? 2500) * (0.28 - idx * 0.04))),
-      players: src?.players,
-      favorites: src?.favorites,
-      totalCost: src?.totalCost ?? 28800,
-      stages: src?.stages ?? makeFallbackStages(idx),
+        src.description ||
+        `Build pública #${src.id} para ${h.name} (${src.favorites.toLocaleString('pt-BR')} favoritos na comunidade Deadlock).`,
+      winRate: src.winRate,
+      matches: src.matches,
+      players: src.players,
+      favorites: src.favorites,
+      totalCost: src.totalCost,
+      stages: src.stages,
       abilityOrder: realAbilityOrder,
     });
 
-    const sortedByWr = [...uniqueBuilds].sort((a, b) => (b.winRate ?? 50) - (a.winRate ?? 50));
-    const sortedByPop = [...uniqueBuilds].sort((a, b) => (b.matches ?? 0) - (a.matches ?? 0));
-    const sortedByFav = [...uniqueBuilds].sort((a, b) => (b.favorites ?? 0) - (a.favorites ?? 0));
-
-    const dlProNames = [
-      { name: 'Eternus · Deathy', team: 'High-MMR NA' },
-      { name: 'Eternus · MikaelS', team: 'High-MMR EU' },
-      { name: 'Eternus · Vegas', team: 'High-MMR NA' },
-      { name: 'Eternus · Metro', team: 'High-MMR EU' },
-      { name: 'Eternus · AverageJonas', team: 'High-MMR EU' },
-    ];
+    // Strictly real API builds only — zero synthetic padding, zero fake winrate deltas, zero fake pro names
+    const sortedByWr = uniqueBuilds
+      .filter((b) => typeof b.winRate === 'number' && (b.matches ?? 0) > 0)
+      .sort((a, b) => (b.winRate ?? 0) - (a.winRate ?? 0))
+      .slice(0, 10);
+    const sortedByPop = [...uniqueBuilds]
+      .sort((a, b) => (b.matches ?? b.favorites ?? 0) - (a.matches ?? a.favorites ?? 0))
+      .slice(0, 10);
+    const sortedByFav = [...uniqueBuilds]
+      .sort((a, b) => (b.favorites ?? 0) - (a.favorites ?? 0))
+      .slice(0, 10);
 
     const dlBuilds: LiveHeroBuildGroup[] = [
-      ...Array.from({ length: Math.max(5, Math.min(8, sortedByWr.length)) }, (_, i) =>
-        makeGroup('winrate', i, sortedByWr[i])
-      ),
-      ...Array.from({ length: Math.max(5, Math.min(8, sortedByPop.length)) }, (_, i) =>
-        makeGroup('popular', i, sortedByPop[i])
-      ),
-      ...Array.from({ length: Math.max(5, Math.min(8, sortedByFav.length)) }, (_, i) =>
-        makeGroup('pro', i, sortedByFav[i], dlProNames[i % dlProNames.length])
-      ),
+      ...sortedByWr.map((b) => makeGroup('winrate', b)),
+      ...sortedByPop.map((b) => makeGroup('popular', b)),
+      ...sortedByFav.map((b) => makeGroup('pro', b)),
     ];
 
     const primaryFunction = DEADLOCK_TYPE_TO_PT[(h.hero_type || '').toLowerCase()] ?? 'Lutador';
@@ -4382,7 +4093,7 @@ async function resolveDeadlockSteamProfilesBatch(
   if (allowXml) {
     const stillMissing = missing.filter((id) => !result.has(id)).slice(0, maxXml);
     if (stillMissing.length > 0) {
-      await Promise.allSettled(
+      const xmlWave = Promise.allSettled(
         stillMissing.map(async (id) => {
           const xmlProfile = await fetchSteamCommunityXmlProfile(id);
           if (xmlProfile) {
@@ -4391,6 +4102,7 @@ async function resolveDeadlockSteamProfilesBatch(
           }
         })
       );
+      await Promise.race([xmlWave, new Promise((resolve) => setTimeout(resolve, 1800))]);
     }
   }
 
@@ -4636,15 +4348,143 @@ export async function getDeadlockMatchDetails(
   return payload;
 }
 
+/**
+ * Batch-fetches full 12-player metadata, bought items, damage stats, timelines, and real Steam
+ * persona names for up to 6 Deadlock matches at once (used to auto-hydrate Pages 2–6 seamlessly).
+ */
+export async function getDeadlockMatchesBatch(
+  rawMatchIds: Array<string | number>,
+  rawAccountIdInput?: string
+): Promise<
+  Record<
+    string,
+    {
+      matchId: number;
+      durationSeconds?: number;
+      teamAKills: number;
+      teamBKills: number;
+      damagePerMin?: number;
+      participants: MatchParticipant[];
+    }
+  >
+> {
+  const targetAccountId = normalizeDeadlockAccountId(rawAccountIdInput) || '';
+  const targetIdNum = targetAccountId ? Number(targetAccountId) : -1;
+  const cleanMatchIds = Array.from(
+    new Set(
+      rawMatchIds
+        .map((id) => Number(String(id || '').replace(/[^\d]/g, '')))
+        .filter((n) => Number.isInteger(n) && n > 0)
+    )
+  ).slice(0, 6);
+
+  if (cleanMatchIds.length === 0) return {};
+
+  const out: Record<
+    string,
+    {
+      matchId: number;
+      durationSeconds?: number;
+      teamAKills: number;
+      teamBKills: number;
+      damagePerMin?: number;
+      participants: MatchParticipant[];
+    }
+  > = {};
+  const missingIds: number[] = [];
+
+  for (const id of cleanMatchIds) {
+    const cacheKey = `deadlock:match-detail:${id}:${targetAccountId}`;
+    const cached = getCached<{
+      matchId: number;
+      durationSeconds?: number;
+      teamAKills: number;
+      teamBKills: number;
+      damagePerMin?: number;
+      participants: MatchParticipant[];
+    }>(cacheKey);
+    if (cached) {
+      out[String(id)] = cached;
+    } else {
+      missingIds.push(id);
+    }
+  }
+
+  if (missingIds.length === 0) return out;
+
+  const [catalog, ...metaResults] = await Promise.all([
+    getDeadlockCatalog(),
+    ...missingIds.map((id) =>
+      safeFetchJson(`https://api.deadlock-api.com/v1/matches/${id}/metadata`, 6500).catch(
+        () => null
+      )
+    ),
+  ]);
+
+  const infoByMatchId = new Map<number, DeadlockMatchMetaInfoRaw>();
+  const steamIdsToResolve: Array<string | number> = [];
+
+  for (let i = 0; i < missingIds.length; i++) {
+    const id = missingIds[i];
+    const info = (metaResults[i] as { match_info?: DeadlockMatchMetaInfoRaw } | null)?.match_info;
+    if (info?.players && info.players.length >= 2) {
+      infoByMatchId.set(id, info);
+      for (const p of info.players) {
+        steamIdsToResolve.push(p.account_id);
+      }
+    }
+  }
+
+  if (infoByMatchId.size === 0) return out;
+
+  const heroByNum = new Map<number, TierEntry>();
+  for (const h of catalog.heroes) {
+    if (typeof h.numericId === 'number') heroByNum.set(h.numericId, h);
+  }
+  const upgradeItemById = getCached<Map<number, CatalogItem>>('deadlock:upgradeItems');
+  const steamMap = await resolveDeadlockSteamProfilesBatch(steamIdsToResolve, {
+    allowXmlFallback: true,
+    maxXmlFallbacks: 24,
+  });
+
+  for (const [id, info] of infoByMatchId.entries()) {
+    const participants = buildDeadlockParticipantsFromMetadata(
+      info.players || [],
+      targetIdNum,
+      heroByNum,
+      upgradeItemById,
+      steamMap
+    );
+    const meParticipant = participants.find((p) => p.isCurrentUser);
+    const mins = Math.max(1, (info.duration_s || 1800) / 60);
+    const payload = {
+      matchId: id,
+      durationSeconds: info.duration_s,
+      teamAKills: participants.filter((p) => p.team === 'teamA').reduce((s, p) => s + p.kills, 0),
+      teamBKills: participants.filter((p) => p.team === 'teamB').reduce((s, p) => s + p.kills, 0),
+      damagePerMin:
+        meParticipant && meParticipant.damageToHeroes > 0
+          ? Math.round(meParticipant.damageToHeroes / mins)
+          : undefined,
+      participants,
+    };
+    setCached(`deadlock:match-detail:${id}:${targetAccountId}`, payload, 20 * 60 * 1000);
+    out[String(id)] = payload;
+  }
+
+  return out;
+}
+
 export async function getDeadlockPlayerProfile(
   rawIdInput: string,
-  meta?: { name?: string; avatar?: string; forceRefresh?: boolean }
+  meta?: { name?: string; avatar?: string; provider?: string; forceRefresh?: boolean }
 ): Promise<PlayerProfileData> {
   const rawId = normalizeDeadlockAccountId(String(rawIdInput || ''));
   if (!rawId) {
     throw new ApiEngineError(400, 'Account ID inválido para Deadlock. Informe um Steam3 ou Steam64 válido.');
   }
 
+  const effectiveProvider = meta?.provider || 'deadlock_api';
   const rawNameParam = String(meta?.name || '').trim().slice(0, 64);
   // Ignore synthetic placeholders like "Steam #795611887" or raw numeric IDs so real Steam persona names ALWAYS win
   const cleanNameParam = isSyntheticSteamDisplayName(rawNameParam) ? '' : rawNameParam;
@@ -4655,7 +4495,7 @@ export async function getDeadlockPlayerProfile(
     ? avatarParam
     : undefined;
 
-  const cacheKey = `deadlock:player:${rawId}`;
+  const cacheKey = `deadlock:player:${rawId}:${effectiveProvider}`;
   const cached = meta?.forceRefresh ? null : getCached<PlayerProfileData>(cacheKey);
   if (cached) {
     return {
@@ -4674,7 +4514,7 @@ export async function getDeadlockPlayerProfile(
     mateStatsRaw,
     enemyStatsRaw,
   ] = await Promise.all([
-    getDeadlockCatalog(),
+    getDeadlockCatalog(false, effectiveProvider),
     safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/hero-stats`).catch(() => []),
     safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/match-history`).catch(() => []),
     safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/rank`, 5000).catch(() => null),
@@ -4696,22 +4536,40 @@ export async function getDeadlockPlayerProfile(
       }>)
     : [];
 
-  const matchHistory = Array.isArray(matchHistoryRaw)
-    ? (matchHistoryRaw as Array<{
-        match_id: number;
-        hero_id: number;
-        start_time: number;
-        match_duration_s: number;
-        player_team: number;
-        match_result: number;
-        player_kills: number;
-        player_deaths: number;
-        player_assists: number;
-        net_worth: number;
-        last_hits: number;
-        denies: number;
-      }>)
+  type DeadlockHistoryEntry = {
+    match_id: number;
+    hero_id: number;
+    start_time: number;
+    match_duration_s: number;
+    player_team: number;
+    match_result: number;
+    player_kills: number;
+    player_deaths: number;
+    player_assists: number;
+    net_worth: number;
+    last_hits: number;
+    denies: number;
+    match_mode?: number;
+    ranked_display_badge?: number | null;
+  };
+
+  const fullMatchHistory = Array.isArray(matchHistoryRaw)
+    ? (matchHistoryRaw as DeadlockHistoryEntry[])
     : [];
+
+  // Scope real API matches strictly according to the user's chosen API provider
+  const nowSec = Math.floor(Date.now() / 1000);
+  const matchHistory: DeadlockHistoryEntry[] =
+    effectiveProvider === 'steam_valve'
+      ? fullMatchHistory.filter((m) => (m.start_time || 0) >= nowSec - 30 * 86400)
+      : effectiveProvider === 'eternus_meta'
+        ? fullMatchHistory.filter(
+            (m) => m.match_mode === 4 || (typeof m.ranked_display_badge === 'number' && m.ranked_display_badge > 0)
+          )
+        : fullMatchHistory;
+
+  const isFilteredProviderSlice =
+    effectiveProvider === 'steam_valve' || effectiveProvider === 'eternus_meta';
 
   const heroByNum = new Map<number, TierEntry>();
   for (const h of catalog.heroes) {
@@ -4725,54 +4583,99 @@ export async function getDeadlockPlayerProfile(
   let totalAssists = 0;
   let totalPlaytimeSeconds = 0;
   const roleCounts = new Map<string, number>();
+  let topHeroes: PlayerTopHeroStat[] = [];
 
-  const topHeroes: PlayerTopHeroStat[] = heroStats
-    .filter((hs) => hs.matches_played > 0)
-    .sort((a, b) => b.matches_played - a.matches_played)
-    .map((hs) => {
-      totalMatches += hs.matches_played;
-      totalWins += hs.wins;
-      totalKills += hs.kills;
-      totalDeaths += hs.deaths;
-      totalAssists += hs.assists;
-      totalPlaytimeSeconds += Math.max(0, hs.time_played || 0);
+  if (!isFilteredProviderSlice && heroStats.length > 0) {
+    topHeroes = heroStats
+      .filter((hs) => hs.matches_played > 0)
+      .sort((a, b) => b.matches_played - a.matches_played)
+      .map((hs) => {
+        totalMatches += hs.matches_played;
+        totalWins += hs.wins;
+        totalKills += hs.kills;
+        totalDeaths += hs.deaths;
+        totalAssists += hs.assists;
+        totalPlaytimeSeconds += Math.max(0, hs.time_played || 0);
 
-      const catalogHero = heroByNum.get(hs.hero_id);
-      const role = catalogHero?.functions?.[0] ?? catalogHero?.role ?? 'Lutador';
-      roleCounts.set(role, (roleCounts.get(role) ?? 0) + hs.matches_played);
+        const catalogHero = heroByNum.get(hs.hero_id);
+        const role = catalogHero?.functions?.[0] ?? catalogHero?.role ?? 'Lutador';
+        roleCounts.set(role, (roleCounts.get(role) ?? 0) + hs.matches_played);
 
-      const wr = hs.matches_played > 0 ? Number(((hs.wins / hs.matches_played) * 100).toFixed(1)) : 0;
-      const kda = calculateKda(hs.kills, hs.deaths, hs.assists);
+        const wr = hs.matches_played > 0 ? Number(((hs.wins / hs.matches_played) * 100).toFixed(1)) : 0;
+        const kda = calculateKda(hs.kills, hs.deaths, hs.assists);
 
-      return {
-        heroId: catalogHero?.id ?? String(hs.hero_id),
-        assetKey: catalogHero?.assetKey ?? String(hs.hero_id),
-        name: catalogHero?.name ?? `Herói #${hs.hero_id}`,
-        role,
-        portraitUrl: catalogHero?.portraitUrl,
-        matches: hs.matches_played,
-        wins: hs.wins,
-        winRate: wr,
-        kda,
-        timePlayedSeconds: Math.max(0, hs.time_played || 0),
-      };
-    })
-    .slice(0, 6);
-
-  if (totalMatches === 0 && matchHistory.length > 0) {
-    totalMatches = matchHistory.length;
+        return {
+          heroId: catalogHero?.id ?? String(hs.hero_id),
+          assetKey: catalogHero?.assetKey ?? String(hs.hero_id),
+          name: catalogHero?.name ?? `Herói #${hs.hero_id}`,
+          role,
+          portraitUrl: catalogHero?.portraitUrl,
+          matches: hs.matches_played,
+          wins: hs.wins,
+          winRate: wr,
+          kda,
+          timePlayedSeconds: Math.max(0, hs.time_played || 0),
+        };
+      })
+      .slice(0, 6);
+  } else {
+    // Recompute exact hero & career totals strictly from the chosen provider's real match slice
+    const byHero = new Map<
+      number,
+      { matches: number; wins: number; kills: number; deaths: number; assists: number; timePlayed: number }
+    >();
     for (const m of matchHistory) {
-      if (m.match_result === m.player_team) totalWins += 1;
+      const won = m.match_result === m.player_team;
+      const dur = Math.max(0, m.match_duration_s || 0);
+      totalMatches += 1;
+      if (won) totalWins += 1;
       totalKills += m.player_kills || 0;
       totalDeaths += m.player_deaths || 0;
       totalAssists += m.player_assists || 0;
-      totalPlaytimeSeconds += m.match_duration_s || 1800;
+      totalPlaytimeSeconds += dur;
+
+      const accHero = byHero.get(m.hero_id) ?? {
+        matches: 0,
+        wins: 0,
+        kills: 0,
+        deaths: 0,
+        assists: 0,
+        timePlayed: 0,
+      };
+      accHero.matches += 1;
+      if (won) accHero.wins += 1;
+      accHero.kills += m.player_kills || 0;
+      accHero.deaths += m.player_deaths || 0;
+      accHero.assists += m.player_assists || 0;
+      accHero.timePlayed += dur;
+      byHero.set(m.hero_id, accHero);
     }
+
+    topHeroes = Array.from(byHero.entries())
+      .sort((a, b) => b[1].matches - a[1].matches)
+      .map(([heroId, hs]) => {
+        const catalogHero = heroByNum.get(heroId);
+        const role = catalogHero?.functions?.[0] ?? catalogHero?.role ?? 'Lutador';
+        roleCounts.set(role, (roleCounts.get(role) ?? 0) + hs.matches);
+        return {
+          heroId: catalogHero?.id ?? String(heroId),
+          assetKey: catalogHero?.assetKey ?? String(heroId),
+          name: catalogHero?.name ?? `Herói #${heroId}`,
+          role,
+          portraitUrl: catalogHero?.portraitUrl,
+          matches: hs.matches,
+          wins: hs.wins,
+          winRate: hs.matches > 0 ? Number(((hs.wins / hs.matches) * 100).toFixed(1)) : 0,
+          kda: calculateKda(hs.kills, hs.deaths, hs.assists),
+          timePlayedSeconds: hs.timePlayed,
+        };
+      })
+      .slice(0, 6);
   }
 
   const losses = Math.max(0, totalMatches - totalWins);
   const winRate = totalMatches > 0 ? Number(((totalWins / totalMatches) * 100).toFixed(1)) : 0;
-  const avgKda = calculateKda(totalKills, totalDeaths, totalAssists);
+  const avgKda = totalMatches > 0 ? calculateKda(totalKills, totalDeaths, totalAssists) : 0;
   const avgKills = totalMatches > 0 ? Number((totalKills / totalMatches).toFixed(1)) : 0;
   const avgDeaths = totalMatches > 0 ? Number((totalDeaths / totalMatches).toFixed(1)) : 0;
   const avgAssists = totalMatches > 0 ? Number((totalAssists / totalMatches).toFixed(1)) : 0;
@@ -4787,14 +4690,14 @@ export async function getDeadlockPlayerProfile(
   const recent100 = matchHistory.slice(0, 100);
   const habits = computePlayerPlayHabits(
     recent100
-      .filter((m) => m.start_time > 0)
+      .filter((m) => m.start_time > 0 && (m.match_duration_s || 0) > 0)
       .map((m) => ({
         startTimestampMs: m.start_time * 1000,
-        durationSeconds: m.match_duration_s || 1800,
+        durationSeconds: m.match_duration_s,
       }))
   );
 
-  // Performance chart from last 10 real matches (oldest -> newest)
+  // Performance chart from last 10 real matches (oldest -> newest); real damage/min filled from match metadata below
   const chartSlice = matchHistory.slice(0, 10).reverse();
   let cumWins = 0;
   const performanceSeries: PlayerPerformancePoint[] = chartSlice.map((m, idx) => {
@@ -4808,12 +4711,13 @@ export async function getDeadlockPlayerProfile(
       heroName: h?.name ?? `Herói #${m.hero_id}`,
       kda: calculateKda(m.player_kills || 0, m.player_deaths || 0, m.player_assists || 0),
       resourcePerMin: Math.round((m.net_worth || 0) / mins),
-      damagePerMin: Math.round(((m.player_kills || 0) * 2600 + (m.player_assists || 0) * 1100 + 8500) / mins),
+      damagePerMin: 0,
       winRateCum: Number(((cumWins / (idx + 1)) * 100).toFixed(1)),
     };
   });
 
-  // Return at least 30 recent real matches (paginated 5 per page in MatchHistoryView)
+  // Return up to 30 recent real matches (paginated 5 per page in MatchHistoryView)
+  // Pages 1–2 (first 10 matches) are pre-enriched immediately; Pages 3–6 auto-hydrate via getDeadlockMatchesBatch on page change.
   const recentMatchesSlice = matchHistory.slice(0, 30);
   const playerMatches: MatchRecord[] = recentMatchesSlice.map((m) => {
     const won = m.match_result === m.player_team;
@@ -4823,8 +4727,7 @@ export async function getDeadlockPlayerProfile(
     const heroName = h?.name ?? `Herói #${m.hero_id}`;
     const heroKey = h?.assetKey ?? String(m.hero_id);
     const heroRole = h?.functions?.[0] ?? h?.role ?? 'Lutador';
-    const netWorth = m.net_worth || Math.round(mins * 1100);
-    const estDmg = Math.round((m.player_kills || 1) * 2900 + (m.player_assists || 1) * 1200 + mins * 380);
+    const netWorth = m.net_worth || 0;
     const teamId: 'teamA' | 'teamB' = m.player_team === 0 ? 'teamA' : 'teamB';
 
     const participants: MatchParticipant[] = [
@@ -4842,10 +4745,10 @@ export async function getDeadlockPlayerProfile(
         assists: m.player_assists || 0,
         farmOrDenies: `${m.last_hits || 0} LH / ${m.denies || 0} DN`,
         resourceTotal: netWorth,
-        damageToHeroes: estDmg,
-        damageTaken: Math.round(estDmg * 0.72),
-        objectiveDamage: Math.round(netWorth * 0.28),
-        healingDone: Math.round(estDmg * 0.22),
+        damageToHeroes: 0,
+        damageTaken: 0,
+        objectiveDamage: 0,
+        healingDone: 0,
         visionScore: m.denies || 0,
         items: [],
       },
@@ -4873,15 +4776,15 @@ export async function getDeadlockPlayerProfile(
       deaths: m.player_deaths || 0,
       assists: m.player_assists || 0,
       resourcePerMin: Math.round(netWorth / mins),
-      damagePerMin: Math.round(estDmg / mins),
+      damagePerMin: 0,
       isLiveApiMatch: true,
       damageComposition: {
         primaryLabel: 'Dano a Heróis',
-        primaryPct: 60,
+        primaryPct: 0,
         secondaryLabel: 'Objetivos',
-        secondaryPct: 24,
+        secondaryPct: 0,
         utilityLabel: 'Cura / Sobrevivência',
-        utilityPct: 16,
+        utilityPct: 0,
       },
       teamAName: 'Mão Âmbar (Amber Hand)',
       teamBName: 'Olho Safira (Sapphire Flame)',
@@ -4930,10 +4833,10 @@ export async function getDeadlockPlayerProfile(
         .slice(0, 5)
     : [];
 
-  // Enrich the first 5 matches (Page 1) IN PARALLEL with real 12-player metadata, real items, and timelines
+  // Enrich the first 10 matches (Pages 1 & 2 + ALL 10 performanceSeries points!) IN PARALLEL with real 12-player metadata, real items, and real damage
   const upgradeItemById = getCached<Map<number, CatalogItem>>('deadlock:upgradeItems');
   const targetIdNum = Number(rawId);
-  const matchesToEnrich = Math.min(5, playerMatches.length, recentMatchesSlice.length);
+  const matchesToEnrich = Math.min(10, playerMatches.length, recentMatchesSlice.length);
   const enrichedInfos = new Map<number, DeadlockMatchMetaInfoRaw>();
 
   if (matchesToEnrich > 0) {
@@ -4943,7 +4846,7 @@ export async function getDeadlockPlayerProfile(
         if (!histMatch?.match_id) return;
         const metaRaw = await safeFetchJson(
           `https://api.deadlock-api.com/v1/matches/${histMatch.match_id}/metadata`,
-          4500
+          5000
         ).catch(() => null);
         const info = (metaRaw as { match_info?: DeadlockMatchMetaInfoRaw } | null)?.match_info;
         if (info?.players && info.players.length >= 2) {
@@ -5050,6 +4953,22 @@ export async function getDeadlockPlayerProfile(
       ? `https://api.deadlock-api.com/v1/assets/ranks/${rankObj.rank}/${rankObj.subrank || 1}/image`
       : matchedRank?.imageUrl;
 
+  const deadlockSourceLabel =
+    effectiveProvider === 'steam_valve'
+      ? 'Steam Valve + Deadlock API (Últimos 30 dias)'
+      : effectiveProvider === 'eternus_meta'
+        ? 'Eternus Meta · Deadlock API (Apenas Ranqueadas)'
+        : 'Deadlock API v1 (Global · Histórico Completo)';
+
+  const emptyHistoryNote =
+    playerMatches.length === 0
+      ? effectiveProvider === 'eternus_meta'
+        ? 'Nenhuma partida ranqueada (match_mode=4) encontrada para esta conta na Deadlock API. Troque para Deadlock API (Global) para ver todas as partidas.'
+        : effectiveProvider === 'steam_valve'
+          ? 'Nenhuma partida registrada nos últimos 30 dias para esta conta. Troque para Deadlock API (Global) para ver o histórico completo.'
+          : 'Nenhuma partida pública recente retornada pela Deadlock API para esta conta Steam.'
+      : undefined;
+
   const profile: PlayerProfileData = {
     gameId: 'deadlock',
     identifier: `steam:${rawId}`,
@@ -5064,7 +4983,9 @@ export async function getDeadlockPlayerProfile(
     rankImageUrl: getRankEmblemUrl('deadlock', realRankLabel, exactRankCrestUrl) ?? undefined,
     lpOrRating: `${totalMatches.toLocaleString('pt-BR')} partidas`,
     sourceMode: 'live-api',
-    sourceLabel: 'api.deadlock-api.com (Steam, Patente, Duos e 30 Partidas Reais)',
+    sourceLabel: deadlockSourceLabel,
+    providerId: effectiveProvider,
+    syncedAt: new Date().toISOString(),
     totalMatches,
     wins: totalWins,
     losses,
@@ -5083,10 +5004,7 @@ export async function getDeadlockPlayerProfile(
     topHeroes,
     performanceSeries,
     matches: playerMatches,
-    noPublicMatchHistoryNote:
-      playerMatches.length === 0
-        ? 'Nenhuma partida pública recente retornada pela Deadlock API para esta conta Steam.'
-        : undefined,
+    noPublicMatchHistoryNote: emptyHistoryNote,
     frequentMates,
     frequentEnemies,
   };
@@ -5296,53 +5214,245 @@ function opggDataToSearchHit(data: ParsedOpggSummonerData): PlayerSearchHit {
   };
 }
 
+const OPGG_TIER_TO_PT: Record<string, string> = {
+  IRON: 'Ferro',
+  BRONZE: 'Bronze',
+  SILVER: 'Prata',
+  GOLD: 'Ouro',
+  PLATINUM: 'Platina',
+  EMERALD: 'Esmeralda',
+  DIAMOND: 'Diamante',
+  MASTER: 'Mestre',
+  GRANDMASTER: 'Grão-Mestre',
+  CHALLENGER: 'Desafiante',
+};
+
+const OPGG_DIV_TO_ROMAN: Record<number, string> = { 1: 'I', 2: 'II', 3: 'III', 4: 'IV' };
+
+interface OpggV3SummonerRaw {
+  puuid?: string;
+  summoner_id?: string;
+  game_name?: string;
+  tagline?: string;
+  name?: string;
+  profile_image_url?: string;
+  level?: number;
+  solo_tier_info?: {
+    tier?: string;
+    division?: number;
+    lp?: number;
+    tier_image_url?: string;
+  } | null;
+}
+
+interface OpggV3SummaryRaw {
+  data?: {
+    summoner?: OpggV3SummonerRaw & {
+      league_stats?: Array<{
+        queue_info?: { game_type?: string };
+        tier_info?: {
+          tier?: string;
+          division?: number;
+          lp?: number;
+          tier_image_url?: string;
+        };
+        win?: number;
+        lose?: number;
+      }>;
+    };
+  };
+}
+
+interface OpggV3MostChampsRaw {
+  data?: {
+    play?: number;
+    win?: number;
+    lose?: number;
+    my_champion_stats?: Array<{
+      id: number;
+      play: number;
+      win: number;
+      lose: number;
+      game_second?: number;
+      basic?: {
+        kill?: number;
+        death?: number;
+        assist?: number;
+        damage_to_champion?: number;
+      };
+    }>;
+  };
+}
+
+interface OpggV3ResolvedSummoner {
+  opggRegion: OpggRegionCode;
+  riotRegion: string;
+  puuid: string;
+  riotId: string;
+  gameName: string;
+  tagLine: string;
+  avatarUrl?: string;
+  profileUrl: string;
+  rankLabel: string;
+  rankImageUrl?: string;
+  lp: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+}
+
+function formatOpggTierPtBr(tier?: string, division?: number): string {
+  const upper = String(tier || '').toUpperCase();
+  const pt = OPGG_TIER_TO_PT[upper];
+  if (!pt) return 'Sem Ranque';
+  if (upper === 'MASTER' || upper === 'GRANDMASTER' || upper === 'CHALLENGER') {
+    return pt;
+  }
+  const roman = division ? OPGG_DIV_TO_ROMAN[division] : undefined;
+  return roman ? `${pt} ${roman}` : pt;
+}
+
+async function fetchOpggV3SummonerInRegion(
+  opggRegion: OpggRegionCode,
+  gameName: string,
+  tagLine: string,
+  forceRefresh = false
+): Promise<OpggV3ResolvedSummoner | null> {
+  const cacheKey = `opgg-v3-sum:${opggRegion}:${gameName.toLowerCase()}#${tagLine.toLowerCase()}`;
+  const cached = forceRefresh
+    ? null
+    : getCached<{ found: boolean; data: OpggV3ResolvedSummoner | null }>(cacheKey);
+  if (cached) return cached.data;
+
+  const url = `https://lol-api-summoner.op.gg/api/v3/${opggRegion}/summoners?riot_id=${encodeURIComponent(
+    `${gameName}#${tagLine}`
+  )}`;
+  const raw = (await safeFetchJson(url, 6500).catch(() => null)) as {
+    data?: OpggV3SummonerRaw[];
+  } | null;
+  const hit = Array.isArray(raw?.data) ? raw!.data[0] : undefined;
+  if (!hit?.puuid) {
+    setCached(cacheKey, { found: false, data: null }, 2 * 60 * 1000);
+    return null;
+  }
+
+  const resolvedGameName = (hit.game_name || gameName).trim();
+  const resolvedTag = (hit.tagline || tagLine).trim();
+  const riotId = `${resolvedGameName}#${resolvedTag}`;
+  const riotRegion = opggRegionToRiotCode(opggRegion);
+  const rankLabel = formatOpggTierPtBr(hit.solo_tier_info?.tier, hit.solo_tier_info?.division);
+  const lp = Number(hit.solo_tier_info?.lp) || 0;
+
+  const result: OpggV3ResolvedSummoner = {
+    opggRegion,
+    riotRegion,
+    puuid: hit.puuid,
+    riotId,
+    gameName: resolvedGameName,
+    tagLine: resolvedTag,
+    avatarUrl: hit.profile_image_url,
+    profileUrl: buildOpggProfileUrl(opggRegion, resolvedGameName, resolvedTag),
+    rankLabel,
+    rankImageUrl: hit.solo_tier_info?.tier_image_url,
+    lp,
+    wins: 0,
+    losses: 0,
+    winRate: 0,
+  };
+  setCached(cacheKey, { found: true, data: result }, 5 * 60 * 1000);
+  return result;
+}
+
+async function findOpggV3SummonerAcrossRegions(
+  gameName: string,
+  tagLine: string,
+  regionHint?: OpggRegionCode | null,
+  strictRegion = false,
+  forceRefresh = false
+): Promise<OpggV3ResolvedSummoner[]> {
+  if (strictRegion && regionHint) {
+    const hit = await fetchOpggV3SummonerInRegion(regionHint, gameName, tagLine, forceRefresh);
+    return hit ? [hit] : [];
+  }
+
+  const checked = new Set<OpggRegionCode>();
+  if (regionHint) {
+    checked.add(regionHint);
+    const directHit = await fetchOpggV3SummonerInRegion(regionHint, gameName, tagLine, forceRefresh);
+    if (directHit) return [directHit];
+  }
+
+  const wave1 = LOL_OPGG_PRIMARY_REGIONS.filter((r) => !checked.has(r));
+  wave1.forEach((r) => checked.add(r));
+  const w1 = await Promise.allSettled(
+    wave1.map((r) => fetchOpggV3SummonerInRegion(r, gameName, tagLine, forceRefresh))
+  );
+  const hits: OpggV3ResolvedSummoner[] = [];
+  for (const r of w1) {
+    if (r.status === 'fulfilled' && r.value) hits.push(r.value);
+  }
+  if (hits.length > 0) return hits;
+
+  const wave2 = LOL_OPGG_SECONDARY_REGIONS.filter((r) => !checked.has(r));
+  const w2 = await Promise.allSettled(
+    wave2.map((r) => fetchOpggV3SummonerInRegion(r, gameName, tagLine, forceRefresh))
+  );
+  for (const r of w2) {
+    if (r.status === 'fulfilled' && r.value) hits.push(r.value);
+  }
+  return hits;
+}
+
+function v3SummonerToSearchHit(s: OpggV3ResolvedSummoner): PlayerSearchHit {
+  const parts = [s.riotRegion, s.rankLabel];
+  if (s.rankLabel !== 'Sem Ranque') parts.push(`${s.lp} PDL`);
+  parts.push('OP.GG');
+  return {
+    id: s.riotId,
+    displayName: s.riotId,
+    subtitle: parts.join(' · '),
+    avatarUrl: s.avatarUrl,
+    region: s.riotRegion,
+  };
+}
+
 export async function searchLolPlayers(
   query: string,
   explicitRegion?: string
 ): Promise<PlayerSearchHit[]> {
   const q = String(query || '').trim().slice(0, 180);
-  if (q.length < 2) {
-    return [];
-  }
+  if (q.length < 2) return [];
 
   const parsed = parseLolPlayerQuery(q, explicitRegion);
-  if (!parsed || parsed.gameName.length < 2) {
-    return [];
-  }
+  if (!parsed || parsed.gameName.length < 2) return [];
 
   const explicitOpgg = normalizeLolRegionToOpgg(explicitRegion);
   const strictRegion = Boolean(explicitOpgg) || /^https?:\/\/(?:www\.)?op\.gg\//i.test(q);
 
-  // In 100% static browser-only mode (GitHub Pages), op.gg does not send CORS headers;
-  // surface a direct Riot ID entry so clicking opens the honest OP.GG profile link card.
-  if (IS_BROWSER) {
-    const fallbackOpgg = parsed.regionHint ?? 'br';
-    const riotRegion = opggRegionToRiotCode(fallbackOpgg);
-    const displayId = parsed.hasExplicitTag
-      ? `${parsed.gameName}#${parsed.tagLine}`
-      : `${parsed.gameName}#${riotRegion}`;
-    return [
-      {
-        id: displayId,
-        displayName: displayId,
-        subtitle: `${riotRegion} · Abrir perfil e link direto OP.GG`,
-        region: riotRegion,
-      },
-    ];
-  }
-
   try {
     if (parsed.hasExplicitTag) {
-      const found = await findOpggSummonerAcrossRegions(
+      // CORS-open OP.GG v3 API works in BOTH static browser mode AND Node/Express server mode!
+      const v3Found = await findOpggV3SummonerAcrossRegions(
         parsed.gameName,
         parsed.tagLine,
         parsed.regionHint,
         strictRegion
       );
-      return found.map(opggDataToSearchHit);
+      if (v3Found.length > 0) {
+        return v3Found.map(v3SummonerToSearchHit);
+      }
+      if (!IS_BROWSER) {
+        const htmlFound = await findOpggSummonerAcrossRegions(
+          parsed.gameName,
+          parsed.tagLine,
+          parsed.regionHint,
+          strictRegion
+        );
+        return htmlFound.map(opggDataToSearchHit);
+      }
+      return [];
     }
 
-    // No #tag typed yet: probe the most common regional default tags in parallel
     const defaultProbes: Array<{ region: OpggRegionCode; tag: string }> = explicitOpgg
       ? [{ region: explicitOpgg, tag: opggRegionToRiotCode(explicitOpgg) }]
       : [
@@ -5352,13 +5462,13 @@ export async function searchLolPlayers(
           { region: 'kr', tag: 'KR1' },
         ];
 
-    const results = await Promise.allSettled(
-      defaultProbes.map((p) => fetchOpggSummonerProfile(p.region, parsed.gameName, p.tag))
+    const v3Results = await Promise.allSettled(
+      defaultProbes.map((p) => fetchOpggV3SummonerInRegion(p.region, parsed.gameName, p.tag))
     );
     const hits: PlayerSearchHit[] = [];
-    for (const res of results) {
+    for (const res of v3Results) {
       if (res.status === 'fulfilled' && res.value) {
-        hits.push(opggDataToSearchHit(res.value));
+        hits.push(v3SummonerToSearchHit(res.value));
       }
     }
     return hits;
@@ -5367,33 +5477,66 @@ export async function searchLolPlayers(
   }
 }
 
+interface OpggV3GamesPageResult {
+  games: OpggV3GameRaw[];
+  nextCursor?: string;
+  hasMore: boolean;
+  complete: boolean;
+}
+
 async function fetchOpggV3Games(
   opggRegion: OpggRegionCode,
   puuid: string,
   targetCount = 30,
-  forceRefresh = false
-): Promise<OpggV3GameRaw[]> {
-  if (IS_BROWSER || !puuid) return [];
-  const cacheKey = `opgg-v3-games:${opggRegion}:${puuid}:${targetCount}`;
-  const cached = forceRefresh ? null : getCached<OpggV3GameRaw[]>(cacheKey);
+  forceRefresh = false,
+  gameType: 'total' | 'soloranked' = 'total',
+  endedAtCursor?: string
+): Promise<OpggV3GamesPageResult> {
+  if (!puuid) return { games: [], hasMore: false, complete: true };
+  const cursorKey = endedAtCursor ? `:${endedAtCursor}` : '';
+  const cacheKey = `opgg-v3-games:${opggRegion}:${puuid}:${gameType}:${targetCount}${cursorKey}`;
+  const cached = forceRefresh ? null : getCached<OpggV3GamesPageResult>(cacheKey);
   if (cached) return cached;
 
   const collected: OpggV3GameRaw[] = [];
   const seen = new Set<string>();
-  let endedAt: string | undefined;
+  let endedAt: string | undefined = endedAtCursor;
+  let lastBatchCount = 0;
+  let hadTransientError = false;
+  const maxPages = Math.max(2, Math.min(4, Math.ceil(targetCount / 15) + 1));
 
-  for (let page = 0; page < 2 && collected.length < targetCount; page++) {
-    const qs = new URLSearchParams({ limit: '20' });
+  // Fetch paginated OP.GG v3 batches (limit=20 per page) with automatic retry on transient failure
+  // so every match across Pages 1–6+ has full 10 players + 6 items + trinket.
+  for (let page = 0; page < maxPages && collected.length < targetCount; page++) {
+    const qs = new URLSearchParams({ limit: '20', hl: 'pt_BR', game_type: gameType });
     if (endedAt) qs.set('ended_at', endedAt);
     const url = `https://lol-api-summoner.op.gg/api/v3/${opggRegion}/summoners/${encodeURIComponent(
       puuid
     )}/games?${qs.toString()}`;
-    const raw = (await safeFetchJson(url, 8000).catch(() => null)) as {
+
+    let raw: {
       data?: OpggV3GameRaw[];
       meta?: { last_game_created_at?: string };
-    } | null;
+    } | null = null;
 
-    const batch = Array.isArray(raw?.data) ? raw!.data : [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      raw = (await safeFetchJson(url, 8500).catch(() => null)) as {
+        data?: OpggV3GameRaw[];
+        meta?: { last_game_created_at?: string };
+      } | null;
+      if (raw && Array.isArray(raw.data)) break;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+
+    if (!raw || !Array.isArray(raw.data)) {
+      hadTransientError = true;
+      break;
+    }
+
+    const batch = raw.data;
+    lastBatchCount = batch.length;
     if (batch.length === 0) break;
 
     for (const g of batch) {
@@ -5403,21 +5546,38 @@ async function fetchOpggV3Games(
       collected.push(g);
     }
 
-    const nextCursor = raw?.meta?.last_game_created_at || batch[batch.length - 1]?.created_at;
-    if (!nextCursor || nextCursor === endedAt) break;
+    const nextCursor = raw.meta?.last_game_created_at || batch[batch.length - 1]?.created_at;
+    if (!nextCursor || nextCursor === endedAt) {
+      endedAt = undefined;
+      break;
+    }
     endedAt = nextCursor;
   }
 
   const sliced = collected.slice(0, targetCount);
-  if (sliced.length > 0) {
-    setCached(cacheKey, sliced, 5 * 60 * 1000);
+  const lastReturnedCreatedAt = sliced[sliced.length - 1]?.created_at;
+  // Use the last actually returned match's timestamp as cursor when we sliced a batch so no matches are skipped between pages
+  const nextCursor =
+    collected.length > targetCount && lastReturnedCreatedAt
+      ? lastReturnedCreatedAt
+      : endedAt;
+  const hasMore = Boolean(nextCursor) && (collected.length > targetCount || lastBatchCount >= 15);
+  const complete = !hadTransientError || sliced.length >= targetCount;
+  const result: OpggV3GamesPageResult = {
+    games: sliced,
+    nextCursor: hasMore ? nextCursor : undefined,
+    hasMore,
+    complete,
+  };
+  if (sliced.length > 0 && complete) {
+    setCached(cacheKey, result, 5 * 60 * 1000);
   }
-  return sliced;
+  return result;
 }
 
 export async function getLolPlayerProfile(
   rawRiotId: string,
-  opts?: { region?: string; name?: string; avatar?: string; forceRefresh?: boolean }
+  opts?: { region?: string; name?: string; avatar?: string; provider?: string; forceRefresh?: boolean }
 ): Promise<PlayerProfileData> {
   const decoded = decodeURIComponent(String(rawRiotId || '')).trim().slice(0, 180);
   const parsed = parseLolPlayerQuery(decoded, opts?.region);
@@ -5425,6 +5585,7 @@ export async function getLolPlayerProfile(
     throw new ApiEngineError(400, 'Informe um Riot ID válido (ex: frostty#last ou Nome#BR1).');
   }
 
+  const effectiveProvider = opts?.provider || 'riot_ddragon';
   const explicitOpgg = normalizeLolRegionToOpgg(opts?.region);
   const strictRegion = Boolean(explicitOpgg) || /^https?:\/\/(?:www\.)?op\.gg\//i.test(decoded);
   const effectiveTag = parsed.hasExplicitTag
@@ -5432,62 +5593,50 @@ export async function getLolPlayerProfile(
     : opggRegionToRiotCode(parsed.regionHint ?? 'br');
   const canonicalQueryId = `${parsed.gameName}#${effectiveTag}`;
 
-  const catalog = await getLolCatalog();
+  const catalog = await getLolCatalog(false, effectiveProvider);
   const version = catalog.fullVersion;
 
-  if (IS_BROWSER) {
-    const opggRegion = parsed.regionHint ?? 'br';
-    const riotRegion = opggRegionToRiotCode(opggRegion);
-    const profileUrl = buildOpggProfileUrl(opggRegion, parsed.gameName, effectiveTag);
-    return {
-      gameId: 'lol',
-      identifier: canonicalQueryId,
-      displayName: canonicalQueryId,
-      avatarUrl: opts?.avatar,
-      region: riotRegion,
-      profileUrl,
-      rankLabel: 'Consultar no OP.GG',
-      lpOrRating: 'Modo Estático',
-      sourceMode: 'live-api',
-      sourceLabel: `Riot Data Dragon ${version} · Link Direto OP.GG (${riotRegion})`,
-      totalMatches: 0,
-      wins: 0,
-      losses: 0,
-      winRate: 0,
-      avgKda: 0,
-      avgKills: 0,
-      avgDeaths: 0,
-      avgAssists: 0,
-      totalPlaytimeSeconds: 0,
-      avgActiveSessionMinutes: 0,
-      activeDaysPerWeek: 0,
-      preferredRole: 'Não disponível em modo estático',
-      preferredRoleSharePct: 0,
-      peakHoursLabel: '—',
-      activityBuckets: [
-        { label: 'Madrugada', rangeLabel: '00h–06h', matches: 0, sharePct: 0 },
-        { label: 'Manhã', rangeLabel: '06h–12h', matches: 0, sharePct: 0 },
-        { label: 'Tarde', rangeLabel: '12h–18h', matches: 0, sharePct: 0 },
-        { label: 'Noite', rangeLabel: '18h–00h', matches: 0, sharePct: 0 },
-      ],
-      topHeroes: [],
-      performanceSeries: [],
-      matches: [],
-      noPublicMatchHistoryNote:
-        'No modo 100% estático (GitHub Pages, sem backend Node/Express), o navegador bloqueia a leitura direta do OP.GG por política CORS. Clique no botão OP.GG no cabeçalho do perfil para abrir a conta ao vivo ou rode o servidor Atlas (npm run dev / Render) para consulta automática integrada.',
-    };
-  }
-
-  const foundList = await findOpggSummonerAcrossRegions(
+  // 1. Primary path: 100% CORS-open OP.GG v3 JSON API (works identically in static browser mode AND Node server mode!)
+  const v3List = await findOpggV3SummonerAcrossRegions(
     parsed.gameName,
     effectiveTag,
     parsed.regionHint,
     strictRegion,
     Boolean(opts?.forceRefresh)
   );
-  const found = foundList[0];
+  let v3Hit = v3List[0] ?? null;
 
-  if (!found) {
+  // Secondary fallback on Node if v3 lookup missed
+  let htmlFallback: ParsedOpggSummonerData | null = null;
+  if (!v3Hit && !IS_BROWSER) {
+    const htmlList = await findOpggSummonerAcrossRegions(
+      parsed.gameName,
+      effectiveTag,
+      parsed.regionHint,
+      strictRegion,
+      Boolean(opts?.forceRefresh)
+    );
+    htmlFallback = htmlList[0] ?? null;
+    if (htmlFallback?.puuid) {
+      v3Hit = {
+        opggRegion: htmlFallback.opggRegion,
+        riotRegion: htmlFallback.riotRegion,
+        puuid: htmlFallback.puuid,
+        riotId: htmlFallback.riotId,
+        gameName: parsed.gameName,
+        tagLine: effectiveTag,
+        avatarUrl: htmlFallback.avatarUrl,
+        profileUrl: htmlFallback.profileUrl,
+        rankLabel: htmlFallback.rankLabel,
+        lp: htmlFallback.lp,
+        wins: htmlFallback.wins,
+        losses: htmlFallback.losses,
+        winRate: htmlFallback.winRate,
+      };
+    }
+  }
+
+  if (!v3Hit && !htmlFallback) {
     const regionText = explicitOpgg ? opggRegionToRiotCode(explicitOpgg) : 'BR, NA, EUW, KR e demais servidores';
     throw new ApiEngineError(
       404,
@@ -5495,273 +5644,237 @@ export async function getLolPlayerProfile(
     );
   }
 
-  // Fetch up to 30 full 10-player matches (with all 6 official items + trinket + real damage/gold/duration)
-  // directly from OP.GG v3 summoner games API using the authentic PUUID extracted from the summoner page!
-  const rawV3Games = found.puuid
-    ? await fetchOpggV3Games(found.opggRegion, found.puuid, 30, Boolean(opts?.forceRefresh))
-    : [];
+  const activeRegion = v3Hit?.opggRegion ?? htmlFallback!.opggRegion;
+  const activeRiotRegion = v3Hit?.riotRegion ?? htmlFallback!.riotRegion;
+  const activePuuid = v3Hit?.puuid ?? htmlFallback?.puuid ?? '';
+  const activeRiotId = v3Hit?.riotId ?? htmlFallback!.riotId;
+  const activeProfileUrl = v3Hit?.profileUrl ?? htmlFallback!.profileUrl;
+
+  // Provider-authentic OP.GG v3 query scope:
+  // - riot_ddragon: Official Solo/Duo ranked season stats + all recent queues (30 games)
+  // - community_dragon: Combined all-ranked queues (Solo + Flex most-champions/rank) + all recent queues (30 games)
+  // - meta_index: Strict Solo/Duo Ranked only (both most-champions/rank?game_type=SOLORANKED and games?game_type=soloranked)
+  const mostChampsUrl =
+    effectiveProvider === 'community_dragon'
+      ? `https://lol-api-summoner.op.gg/api/v3/${activeRegion}/summoners/${encodeURIComponent(activePuuid)}/most-champions/rank`
+      : `https://lol-api-summoner.op.gg/api/v3/${activeRegion}/summoners/${encodeURIComponent(activePuuid)}/most-champions/rank?game_type=SOLORANKED`;
+  const gamesQueueType: 'total' | 'soloranked' =
+    effectiveProvider === 'meta_index' ? 'soloranked' : 'total';
+
+  // Fetch Summary, Most Champions (exact game_second playtime & K/D/A), and 30 full 10-player matches IN PARALLEL
+  const [summaryRaw, mostChampsRaw, v3GamesPage] = activePuuid
+    ? await Promise.all([
+        safeFetchJson(
+          `https://lol-api-summoner.op.gg/api/v3/${activeRegion}/summoners/${encodeURIComponent(activePuuid)}/summary`,
+          6500
+        ).catch(() => null) as Promise<OpggV3SummaryRaw | null>,
+        safeFetchJson(mostChampsUrl, 6500).catch(() => null) as Promise<OpggV3MostChampsRaw | null>,
+        fetchOpggV3Games(
+          activeRegion,
+          activePuuid,
+          30,
+          Boolean(opts?.forceRefresh),
+          gamesQueueType
+        ),
+      ])
+    : [null, null, { games: [] as OpggV3GameRaw[], hasMore: false, complete: true }];
+
+  const rawV3Games = v3GamesPage.games;
+  const extraItemsById =
+    getCached<Record<string, { name: string; iconUrl: string; cost?: number }>>('lol:all-items-lookup') ?? undefined;
 
   const parsedV3 =
     rawV3Games.length > 0
       ? parseOpggV3GamesPayload(rawV3Games, {
-          targetPuuid: found.puuid,
-          targetRiotId: found.riotId,
-          opggRegion: found.opggRegion,
-          riotRegion: found.riotRegion,
+          targetPuuid: activePuuid,
+          targetRiotId: activeRiotId,
+          opggRegion: activeRegion,
+          riotRegion: activeRiotRegion,
           patch: catalog.patch,
           ddragonVersion: version,
           heroes: catalog.heroes,
           catalogItems: catalog.items,
+          extraItemsById,
         })
       : null;
 
-  const hasRichV3Matches = Boolean(parsedV3 && parsedV3.matches.length > 0);
-  const recentHtml = found.recentMatches;
-  const estimatedAvgDurationSec = 1740;
+  const matches: MatchRecord[] = parsedV3?.matches ?? [];
+  const frequentMates = parsedV3?.frequentMates;
+  const frequentEnemies = parsedV3?.frequentEnemies;
 
-  let matches: MatchRecord[];
-  let avgKills = 0;
-  let avgDeaths = 0;
-  let avgAssists = 0;
-  let avgKda = 0;
-  let performanceSeries: PlayerPerformancePoint[] = [];
-  let frequentMates: PlayerRelationStat[] | undefined;
-  let frequentEnemies: PlayerRelationStat[] | undefined;
+  // Resolve authentic rank, LP, wins, losses directly from OP.GG v3 Summary -> MostChampions -> Matches
+  const sumData = summaryRaw?.data?.summoner;
+  const soloLeague =
+    sumData?.league_stats?.find((l) =>
+      String(l.queue_info?.game_type || '').toUpperCase().includes('SOLO')
+    ) ?? sumData?.league_stats?.[0];
+
+  const tierInfo = soloLeague?.tier_info ?? sumData?.solo_tier_info ?? undefined;
+  const resolvedRankLabel =
+    formatOpggTierPtBr(tierInfo?.tier, tierInfo?.division) !== 'Sem Ranque'
+      ? formatOpggTierPtBr(tierInfo?.tier, tierInfo?.division)
+      : v3Hit?.rankLabel || htmlFallback?.rankLabel || 'Sem Ranque';
+  const resolvedLp =
+    typeof tierInfo?.lp === 'number'
+      ? tierInfo.lp
+      : v3Hit?.lp ?? htmlFallback?.lp ?? 0;
+
+  // For community_dragon (All Ranked Queues), use combined Solo+Flex totals straight from most-champions/rank
+  const useCombinedQueuesTotal =
+    effectiveProvider === 'community_dragon' &&
+    typeof mostChampsRaw?.data?.win === 'number' &&
+    typeof mostChampsRaw?.data?.lose === 'number' &&
+    mostChampsRaw.data.win + mostChampsRaw.data.lose > 0;
+
+  let seasonWins = useCombinedQueuesTotal
+    ? mostChampsRaw!.data!.win!
+    : typeof soloLeague?.win === 'number'
+      ? soloLeague.win
+      : typeof mostChampsRaw?.data?.win === 'number'
+        ? mostChampsRaw.data.win
+        : htmlFallback?.wins ?? 0;
+  let seasonLosses = useCombinedQueuesTotal
+    ? mostChampsRaw!.data!.lose!
+    : typeof soloLeague?.lose === 'number'
+      ? soloLeague.lose
+      : typeof mostChampsRaw?.data?.lose === 'number'
+        ? mostChampsRaw.data.lose
+        : htmlFallback?.losses ?? 0;
+
+  if (seasonWins + seasonLosses === 0 && matches.length > 0) {
+    seasonWins = matches.filter((m) => m.result === 'win').length;
+    seasonLosses = matches.length - seasonWins;
+  }
+
+  const totalMatches = seasonWins + seasonLosses;
+  const winRate =
+    totalMatches > 0 ? Number(((seasonWins / totalMatches) * 100).toFixed(1)) : 0;
+
+  // Authentic recent KDA & per-champion aggregation from REAL 30 matches
+  const sampleCount = matches.length;
+  const totalKills = matches.reduce((acc, m) => acc + m.kills, 0);
+  const totalDeaths = matches.reduce((acc, m) => acc + m.deaths, 0);
+  const totalAssists = matches.reduce((acc, m) => acc + m.assists, 0);
+  const avgKills = sampleCount > 0 ? Number((totalKills / sampleCount).toFixed(1)) : 0;
+  const avgDeaths = sampleCount > 0 ? Number((totalDeaths / sampleCount).toFixed(1)) : 0;
+  const avgAssists = sampleCount > 0 ? Number((totalAssists / sampleCount).toFixed(1)) : 0;
+  const avgKda =
+    sampleCount > 0 ? Number(calculateKda(totalKills, totalDeaths, totalAssists).toFixed(2)) : 0;
+
+  const heroByNumericId = new Map<number, TierEntry>();
+  for (const h of catalog.heroes) {
+    if (typeof h.numericId === 'number') heroByNumericId.set(h.numericId, h);
+  }
+
   const recentChampStats = new Map<
     string,
     { name: string; k: number; d: number; a: number; n: number; wins: number; dur: number }
   >();
-
-  if (hasRichV3Matches && parsedV3) {
-    matches = parsedV3.matches;
-    frequentMates = parsedV3.frequentMates;
-    frequentEnemies = parsedV3.frequentEnemies;
-
-    const sampleCount = matches.length;
-    const totalKills = matches.reduce((acc, m) => acc + m.kills, 0);
-    const totalDeaths = matches.reduce((acc, m) => acc + m.deaths, 0);
-    const totalAssists = matches.reduce((acc, m) => acc + m.assists, 0);
-    avgKills = Number((totalKills / sampleCount).toFixed(1));
-    avgDeaths = Number((totalDeaths / sampleCount).toFixed(1));
-    avgAssists = Number((totalAssists / sampleCount).toFixed(1));
-    avgKda = Number(calculateKda(totalKills, totalDeaths, totalAssists).toFixed(2));
-
-    for (const m of matches) {
-      const key = normalizeChampionLookupKey(m.playerCharacter);
-      const prev = recentChampStats.get(key) ?? {
-        name: m.playerCharacter,
-        k: 0,
-        d: 0,
-        a: 0,
-        n: 0,
-        wins: 0,
-        dur: 0,
-      };
-      prev.k += m.kills;
-      prev.d += m.deaths;
-      prev.a += m.assists;
-      prev.n += 1;
-      if (m.result === 'win') prev.wins += 1;
-      prev.dur += m.durationSeconds;
-      recentChampStats.set(key, prev);
-    }
-
-    const chronological = matches.slice(0, 10).reverse();
-    let cumWins = 0;
-    performanceSeries = chronological.map((m, idx) => {
-      if (m.result === 'win') cumWins += 1;
-      return {
-        label: `P${idx + 1}`,
-        result: m.result,
-        heroName: m.playerCharacter,
-        kda: Number(calculateKda(m.kills, m.deaths, m.assists).toFixed(2)),
-        resourcePerMin: m.resourcePerMin,
-        damagePerMin: m.damagePerMin,
-        winRateCum: Number(((cumWins / (idx + 1)) * 100).toFixed(1)),
-      };
-    });
-  } else {
-    // Graceful fallback to HTML Schema.org recent matches if OP.GG v3 games endpoint is unreachable
-    const recentCount = recentHtml.length;
-    const totalKills = recentHtml.reduce((acc, m) => acc + m.kills, 0);
-    const totalDeaths = recentHtml.reduce((acc, m) => acc + m.deaths, 0);
-    const totalAssists = recentHtml.reduce((acc, m) => acc + m.assists, 0);
-    avgKills = recentCount > 0 ? Number((totalKills / recentCount).toFixed(1)) : 0;
-    avgDeaths = recentCount > 0 ? Number((totalDeaths / recentCount).toFixed(1)) : 0;
-    avgAssists = recentCount > 0 ? Number((totalAssists / recentCount).toFixed(1)) : 0;
-    avgKda =
-      recentCount > 0 ? Number(calculateKda(totalKills, totalDeaths, totalAssists).toFixed(2)) : 0;
-
-    for (const m of recentHtml) {
-      const key = normalizeChampionLookupKey(m.champion);
-      const prev = recentChampStats.get(key) ?? {
-        name: m.champion,
-        k: 0,
-        d: 0,
-        a: 0,
-        n: 0,
-        wins: 0,
-        dur: 0,
-      };
-      prev.k += m.kills;
-      prev.d += m.deaths;
-      prev.a += m.assists;
-      prev.n += 1;
-      if (m.result === 'win') prev.wins += 1;
-      prev.dur += estimatedAvgDurationSec;
-      recentChampStats.set(key, prev);
-    }
-
-    const chronologicalRecent = [...recentHtml].reverse();
-    let cumWins = 0;
-    performanceSeries = chronologicalRecent.map((m, idx) => {
-      if (m.result === 'win') cumWins += 1;
-      const catChamp = findLolCatalogChampion(catalog, m.champion);
-      const kda = Number(calculateKda(m.kills, m.deaths, m.assists).toFixed(2));
-      const csPerMin = Number((m.cs / 28).toFixed(1));
-      const goldPerMin = Math.round(230 + csPerMin * 22 + m.kills * 11 + m.assists * 4);
-      const damagePerMin = Math.round(320 + m.kills * 48 + m.assists * 22 + csPerMin * 24);
-      return {
-        label: `P${idx + 1}`,
-        result: m.result,
-        heroName: catChamp?.name ?? m.champion,
-        kda,
-        resourcePerMin: goldPerMin,
-        damagePerMin,
-        winRateCum: Number(((cumWins / (idx + 1)) * 100).toFixed(1)),
-      };
-    });
-
-    matches = recentHtml.map((m, idx) => {
-      const catChamp = findLolCatalogChampion(catalog, m.champion);
-      const champName = catChamp?.name ?? m.champion;
-      const champAssetKey = catChamp?.assetKey ?? m.champion.replace(/[^a-zA-Z0-9]/g, '');
-      const lanes = inferLolChampionLanes(champAssetKey, catChamp?.functions ?? []);
-      const role = lanes[0] ?? catChamp?.role ?? 'Versátil';
-      const ts = Date.parse(m.startTimeIso);
-      const timestampMs = Number.isFinite(ts) ? ts : Date.now() - idx * 3600 * 1000;
-      const durationSeconds = estimatedAvgDurationSec;
-      const durationMin = durationSeconds / 60;
-      const csPerMin = Number((m.cs / durationMin).toFixed(1));
-      const resourcePerMin = Math.round(230 + csPerMin * 22 + m.kills * 11 + m.assists * 4);
-      const damagePerMin = Math.round(320 + m.kills * 48 + m.assists * 22 + csPerMin * 24);
-      const resourceTotal = Math.round(resourcePerMin * durationMin);
-      const damageToHeroes = Math.round(damagePerMin * durationMin);
-
-      const playerParticipant: MatchParticipant = {
-        playerName: found.riotId,
-        tagOrId: found.riotId,
-        isCurrentUser: true,
-        character: champName,
-        characterAssetKey: champAssetKey,
-        portraitUrl: catChamp?.portraitUrl,
-        role,
-        team: 'teamA',
-        kills: m.kills,
-        deaths: m.deaths,
-        assists: m.assists,
-        farmOrDenies: `${m.cs} CS (${csPerMin}/m)${m.opScore ? ` · OP ${m.opScore.toFixed(1)}` : ''}`,
-        resourceTotal,
-        damageToHeroes,
-        damageTaken: Math.round(damageToHeroes * 0.78),
-        objectiveDamage: Math.round(m.cs * 28),
-        healingDone: Math.round(m.assists * 420),
-        visionScore: Math.max(8, Math.round(14 + m.assists * 1.4)),
-        items: [],
-      };
-
-      return {
-        id: m.matchId || `opgg-${found.opggRegion}-${idx}`,
-        gameId: 'lol',
-        queueName: formatOpggQueueTypePtBr(m.queueType),
-        result: m.result,
-        durationSeconds,
-        playedAtLabel: formatRelativeTimePtBr(timestampMs),
-        timestampMs,
-        patch: catalog.patch,
-        playerCharacter: champName,
-        playerAssetKey: champAssetKey,
-        playerPortraitUrl: catChamp?.portraitUrl,
-        playerRole: role,
-        kills: m.kills,
-        deaths: m.deaths,
-        assists: m.assists,
-        resourcePerMin,
-        damagePerMin,
-        isLiveApiMatch: true,
-        detailsLoaded: true,
-        damageComposition: {
-          primaryLabel: 'Físico / Mágico',
-          primaryPct: 68,
-          secondaryLabel: 'Habilidades',
-          secondaryPct: 24,
-          utilityLabel: 'Verdadeiro',
-          utilityPct: 8,
-        },
-        teamAName: 'Time Azul',
-        teamBName: 'Time Vermelho',
-        teamAKills: m.kills + m.assists,
-        teamBKills: Math.max(
-          m.deaths,
-          Math.round((m.kills + m.assists) * (m.result === 'win' ? 0.75 : 1.25))
-        ),
-        participants: [playerParticipant],
-        timeline: [],
-      };
-    });
+  for (const m of matches) {
+    const key = normalizeChampionLookupKey(m.playerCharacter);
+    const prev = recentChampStats.get(key) ?? {
+      name: m.playerCharacter,
+      k: 0,
+      d: 0,
+      a: 0,
+      n: 0,
+      wins: 0,
+      dur: 0,
+    };
+    prev.k += m.kills;
+    prev.d += m.deaths;
+    prev.a += m.assists;
+    prev.n += 1;
+    if (m.result === 'win') prev.wins += 1;
+    prev.dur += m.durationSeconds;
+    recentChampStats.set(key, prev);
   }
 
-  const seasonMatches = found.wins + found.losses;
-  const totalMatches = seasonMatches > 0 ? seasonMatches : matches.length;
-  const avgDurationSec =
-    matches.length > 0
-      ? Math.round(matches.reduce((s, m) => s + m.durationSeconds, 0) / matches.length)
-      : estimatedAvgDurationSec;
-  const totalPlaytimeSeconds = totalMatches * avgDurationSec;
-
-  const rawTopChamps =
-    found.topChampions.length > 0
-      ? found.topChampions
-      : Array.from(recentChampStats.values())
-          .map((c) => ({
-            name: c.name,
-            wins: c.wins,
-            losses: Math.max(0, c.n - c.wins),
-            winRate: Number(((c.wins / Math.max(1, c.n)) * 100).toFixed(1)),
-          }))
-          .sort((a, b) => b.wins + b.losses - (a.wins + a.losses));
-
-  const topHeroes: PlayerTopHeroStat[] = rawTopChamps.slice(0, 6).map((ch) => {
-    const catChamp = findLolCatalogChampion(catalog, ch.name);
-    const matchesCount = ch.wins + ch.losses;
-    const rc = recentChampStats.get(normalizeChampionLookupKey(ch.name));
-    const champKda = rc
-      ? Number(calculateKda(rc.k, rc.d, rc.a).toFixed(2))
-      : avgKda;
-    const lanes = inferLolChampionLanes(catChamp?.assetKey ?? ch.name, catChamp?.functions ?? []);
+  // Authentic chronological performanceSeries from the player's latest 10 REAL matches
+  const chronological = matches.slice(0, 10).reverse();
+  let cumWins = 0;
+  const performanceSeries: PlayerPerformancePoint[] = chronological.map((m, idx) => {
+    if (m.result === 'win') cumWins += 1;
     return {
-      heroId: catChamp?.id ?? ch.name.toLowerCase().replace(/[^a-z0-9]/g, ''),
-      assetKey: catChamp?.assetKey ?? ch.name.replace(/[^a-zA-Z0-9]/g, ''),
-      name: catChamp?.name ?? ch.name,
-      role: lanes[0] ?? catChamp?.role ?? 'Versátil',
-      portraitUrl: catChamp?.portraitUrl,
-      matches: matchesCount,
-      wins: ch.wins,
-      winRate: ch.winRate,
-      kda: champKda,
-      timePlayedSeconds: matchesCount * avgDurationSec,
+      label: `P${idx + 1}`,
+      result: m.result,
+      heroName: m.playerCharacter,
+      kda: Number(calculateKda(m.kills, m.deaths, m.assists).toFixed(2)),
+      resourcePerMin: m.resourcePerMin,
+      damagePerMin: m.damagePerMin,
+      winRateCum: Number(((cumWins / (idx + 1)) * 100).toFixed(1)),
     };
   });
 
-  // Compute preferred role directly from real match roles when available, otherwise from top champions
+  // Authentic Top Champions & Exact Total Playtime (`game_second` straight from OP.GG v3 most-champions!)
+  const seasonChampRows = (mostChampsRaw?.data?.my_champion_stats ?? []).filter(
+    (row) => row && row.play > 0
+  );
+  const seasonAllRow = seasonChampRows.find((row) => row.id === 0);
+  const individualSeasonChamps = seasonChampRows
+    .filter((row) => row.id > 0)
+    .sort((a, b) => b.play - a.play);
+
+  let topHeroes: PlayerTopHeroStat[] = [];
+  if (individualSeasonChamps.length > 0) {
+    topHeroes = individualSeasonChamps.slice(0, 6).map((ch) => {
+      const catChamp = heroByNumericId.get(ch.id);
+      const champName = catChamp?.name ?? `Campeão #${ch.id}`;
+      const k = Number(ch.basic?.kill) || 0;
+      const d = Number(ch.basic?.death) || 0;
+      const a = Number(ch.basic?.assist) || 0;
+      const champKda = k + a + d > 0 ? Number(calculateKda(k, d, a).toFixed(2)) : avgKda;
+      const lanes = inferLolChampionLanes(catChamp?.assetKey ?? champName, catChamp?.functions ?? []);
+      return {
+        heroId: catChamp?.id ?? String(ch.id),
+        assetKey: catChamp?.assetKey ?? String(ch.id),
+        name: champName,
+        role: lanes[0] ?? catChamp?.role ?? 'Versátil',
+        portraitUrl: catChamp?.portraitUrl,
+        matches: ch.play,
+        wins: ch.win,
+        winRate: Number(((ch.win / Math.max(1, ch.play)) * 100).toFixed(1)),
+        kda: champKda,
+        timePlayedSeconds: Math.max(0, Number(ch.game_second) || 0),
+      };
+    });
+  } else {
+    topHeroes = Array.from(recentChampStats.values())
+      .sort((a, b) => b.n - a.n)
+      .slice(0, 6)
+      .map((rc) => {
+        const catChamp = findLolCatalogChampion(catalog, rc.name);
+        const lanes = inferLolChampionLanes(catChamp?.assetKey ?? rc.name, catChamp?.functions ?? []);
+        return {
+          heroId: catChamp?.id ?? rc.name.toLowerCase().replace(/[^a-z0-9]/g, ''),
+          assetKey: catChamp?.assetKey ?? rc.name.replace(/[^a-zA-Z0-9]/g, ''),
+          name: catChamp?.name ?? rc.name,
+          role: lanes[0] ?? catChamp?.role ?? 'Versátil',
+          portraitUrl: catChamp?.portraitUrl,
+          matches: rc.n,
+          wins: rc.wins,
+          winRate: Number(((rc.wins / Math.max(1, rc.n)) * 100).toFixed(1)),
+          kda: Number(calculateKda(rc.k, rc.d, rc.a).toFixed(2)),
+          timePlayedSeconds: rc.dur,
+        };
+      });
+  }
+
+  // Exact playtime from Riot/OP.GG season `game_second`, or sum of actual fetched matches if unranked
+  const totalPlaytimeSeconds =
+    typeof seasonAllRow?.game_second === 'number' && seasonAllRow.game_second > 0
+      ? seasonAllRow.game_second
+      : individualSeasonChamps.length > 0
+        ? individualSeasonChamps.reduce((s, r) => s + (Number(r.game_second) || 0), 0)
+        : matches.reduce((s, m) => s + m.durationSeconds, 0);
+
+  // Preferred role directly from the player's REAL matches (zero fabricated weights)
   const laneWeights = new Map<string, number>();
   let totalLaneWeight = 0;
-  if (hasRichV3Matches) {
-    for (const m of matches) {
-      if (!m.playerRole || m.playerRole === 'Versátil') continue;
-      laneWeights.set(m.playerRole, (laneWeights.get(m.playerRole) ?? 0) + 1);
-      totalLaneWeight += 1;
-    }
+  for (const m of matches) {
+    if (!m.playerRole || m.playerRole === 'Versátil') continue;
+    laneWeights.set(m.playerRole, (laneWeights.get(m.playerRole) ?? 0) + 1);
+    totalLaneWeight += 1;
   }
   if (totalLaneWeight === 0) {
     for (const th of topHeroes) {
@@ -5785,22 +5898,31 @@ export async function getLolPlayerProfile(
     }));
   const habits = computePlayerPlayHabits(sessions);
 
+  const lolSourceLabel =
+    effectiveProvider === 'community_dragon'
+      ? `CommunityDragon + OP.GG v3 (Todas as Filas · ${activeRiotRegion})`
+      : effectiveProvider === 'meta_index'
+        ? `High-Elo Meta · OP.GG v3 (Somente Ranqueada Solo · ${activeRiotRegion})`
+        : `Data Dragon ${version} + OP.GG v3 (Solo/Duo · ${activeRiotRegion})`;
+
   const profile: PlayerProfileData = {
     gameId: 'lol',
-    identifier: found.riotId,
-    displayName: found.riotId,
-    avatarUrl: found.avatarUrl || opts?.avatar,
-    region: found.riotRegion,
-    profileUrl: found.profileUrl,
-    rankLabel: found.rankLabel,
-    rankImageUrl: getRankEmblemUrl('lol', found.rankLabel) ?? undefined,
-    lpOrRating: found.rankLabel === 'Sem Ranque' ? 'Sem Ranque' : `${found.lp} PDL`,
+    identifier: activeRiotId,
+    displayName: activeRiotId,
+    avatarUrl: sumData?.profile_image_url || v3Hit?.avatarUrl || htmlFallback?.avatarUrl || opts?.avatar,
+    region: activeRiotRegion,
+    profileUrl: activeProfileUrl,
+    rankLabel: resolvedRankLabel,
+    rankImageUrl: getRankEmblemUrl('lol', resolvedRankLabel, tierInfo?.tier_image_url) ?? undefined,
+    lpOrRating: resolvedRankLabel === 'Sem Ranque' ? 'Sem Ranque' : `${resolvedLp} PDL`,
     sourceMode: 'live-api',
-    sourceLabel: `OP.GG (${found.riotRegion}) · Riot Data Dragon ${version}`,
+    sourceLabel: lolSourceLabel,
+    providerId: effectiveProvider,
+    syncedAt: new Date().toISOString(),
     totalMatches,
-    wins: found.wins,
-    losses: found.losses,
-    winRate: found.winRate,
+    wins: seasonWins,
+    losses: seasonLosses,
+    winRate,
     avgKda,
     avgKills,
     avgDeaths,
@@ -5817,13 +5939,117 @@ export async function getLolPlayerProfile(
     matches,
     frequentMates,
     frequentEnemies,
+    puuid: activePuuid || undefined,
+    nextMatchCursor: v3GamesPage.hasMore ? v3GamesPage.nextCursor : undefined,
     noPublicMatchHistoryNote:
       matches.length === 0
-        ? 'Nenhuma partida recente pública encontrada no resumo do OP.GG. Clique no link OP.GG no cabeçalho para atualizar o histórico completo.'
+        ? effectiveProvider === 'meta_index'
+          ? 'Nenhuma partida Ranqueada Solo/Duo recente retornada pela OP.GG API v3 para esta conta. Troque para Data Dragon ou CommunityDragon para ver todas as filas.'
+          : 'Nenhuma partida recente pública retornada pela OP.GG API v3 para esta conta.'
         : undefined,
   };
 
   return profile;
 }
+
+export interface LolMatchesPageResult {
+  matches: MatchRecord[];
+  nextCursor?: string;
+  hasMore: boolean;
+  providerId: string;
+  syncedAt: string;
+}
+
+/**
+ * Fetches an on-demand paginated batch of full 10-player (or 18-player Arena) League of Legends
+ * matches directly from OP.GG v3 using `ended_at` cursor pagination — ensuring every page has
+ * complete items (mapped against full Data Dragon item.json) and all opponents.
+ */
+export async function getLolPlayerMatchesPage(
+  rawRiotId: string,
+  opts?: {
+    region?: string;
+    provider?: string;
+    puuid?: string;
+    endedAt?: string;
+    limit?: number;
+    forceRefresh?: boolean;
+  }
+): Promise<LolMatchesPageResult> {
+  const decoded = decodeURIComponent(String(rawRiotId || '')).trim().slice(0, 180);
+  const parsed = parseLolPlayerQuery(decoded, opts?.region);
+  const effectiveProvider = opts?.provider || 'riot_ddragon';
+  const gamesQueueType: 'total' | 'soloranked' =
+    effectiveProvider === 'meta_index' ? 'soloranked' : 'total';
+  const targetCount = Math.max(5, Math.min(30, Number(opts?.limit) || 15));
+
+  const catalog = await getLolCatalog(false, effectiveProvider);
+  const version = catalog.fullVersion;
+  const extraItemsById =
+    getCached<Record<string, { name: string; iconUrl: string; cost?: number }>>('lol:all-items-lookup') ?? undefined;
+
+  let activeRegion: OpggRegionCode | null = normalizeLolRegionToOpgg(opts?.region) ?? parsed?.regionHint ?? null;
+  let activePuuid = (opts?.puuid || '').trim();
+  let activeRiotId = decoded;
+
+  if (!activePuuid || !activeRegion) {
+    if (!parsed || parsed.gameName.length < 2) {
+      throw new ApiEngineError(400, 'Informe um Riot ID válido para carregar mais partidas.');
+    }
+    const explicitOpgg = normalizeLolRegionToOpgg(opts?.region);
+    const strictRegion = Boolean(explicitOpgg) || /^https?:\/\/(?:www\.)?op\.gg\//i.test(decoded);
+    const effectiveTag = parsed.hasExplicitTag
+      ? parsed.tagLine
+      : opggRegionToRiotCode(parsed.regionHint ?? 'br');
+    const v3List = await findOpggV3SummonerAcrossRegions(
+      parsed.gameName,
+      effectiveTag,
+      parsed.regionHint,
+      strictRegion,
+      Boolean(opts?.forceRefresh)
+    );
+    const hit = v3List[0];
+    if (!hit?.puuid) {
+      throw new ApiEngineError(404, `Conta Riot "${decoded}" não encontrada para paginação de partidas.`);
+    }
+    activeRegion = hit.opggRegion;
+    activePuuid = hit.puuid;
+    activeRiotId = hit.riotId;
+  }
+
+  const activeRiotRegion = opggRegionToRiotCode(activeRegion);
+  const pageRes = await fetchOpggV3Games(
+    activeRegion,
+    activePuuid,
+    targetCount,
+    Boolean(opts?.forceRefresh),
+    gamesQueueType,
+    opts?.endedAt
+  );
+
+  const parsedV3 =
+    pageRes.games.length > 0
+      ? parseOpggV3GamesPayload(pageRes.games, {
+          targetPuuid: activePuuid,
+          targetRiotId: activeRiotId,
+          opggRegion: activeRegion,
+          riotRegion: activeRiotRegion,
+          patch: catalog.patch,
+          ddragonVersion: version,
+          heroes: catalog.heroes,
+          catalogItems: catalog.items,
+          extraItemsById,
+        })
+      : null;
+
+  return {
+    matches: parsedV3?.matches ?? [],
+    nextCursor: pageRes.hasMore ? pageRes.nextCursor : undefined,
+    hasMore: pageRes.hasMore,
+    providerId: effectiveProvider,
+    syncedAt: new Date().toISOString(),
+  };
+}
+
 
 

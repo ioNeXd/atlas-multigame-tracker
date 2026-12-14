@@ -10,6 +10,9 @@ import { Sidebar, type ActiveRoute } from './components/Sidebar';
 import { TranslationPanelModal } from './components/TranslationPanelModal';
 import { useI18n } from './i18n/I18nContext';
 import {
+  getDefaultProviderIdForGame,
+  getProfileSyncCacheKey,
+  isProfileSyncedWithProvider,
   isSyntheticSteamDisplayName,
   normalizeDeadlockAccountId,
   resolveAccessibleThemeColors,
@@ -111,12 +114,22 @@ export default function App() {
   const livePlayerProfilesRef = useRef<Record<string, PlayerProfileData>>({});
   livePlayerProfilesRef.current = livePlayerProfiles;
 
-  // Preload official live catalogs for all registered games so item icons & portraits resolve globally
+  const preferredApisSignature = useMemo(
+    () =>
+      games
+        .map((g) => `${g.id}:${normalizedProfile.preferredApis[g.id] || getDefaultProviderIdForGame(g.id)}`)
+        .join('|'),
+    [games, normalizedProfile.preferredApis]
+  );
+
+  // Preload official live catalogs using each game's chosen API provider so icons, portraits & telemetry stay in sync globally
   useEffect(() => {
     let cancelled = false;
     Promise.all(
       games.map(async (g) => {
-        const cat = await fetchLiveGameCatalog(g.id);
+        const providerId =
+          normalizedProfile.preferredApis[g.id] || getDefaultProviderIdForGame(g.id);
+        const cat = await fetchLiveGameCatalog(g.id, false, providerId);
         return [g.id, cat] as const;
       })
     ).then((entries) => {
@@ -130,7 +143,8 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [games]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [games, preferredApisSignature]);
 
   const activeGame = useMemo(() => {
     if (route.type !== 'game') return null;
@@ -322,11 +336,22 @@ export default function App() {
 
   const handleCacheLiveProfile = useCallback(
     (account: LinkedAccount, profileData: PlayerProfileData) => {
+      const chosenProvider =
+        profileData.providerId ||
+        latestProfileRef.current.preferredApis[account.gameId] ||
+        getDefaultProviderIdForGame(account.gameId);
       const idKey = `${account.gameId}:${account.identifier.toLowerCase()}`;
+      const scopedKey = getProfileSyncCacheKey(account.gameId, account.identifier, chosenProvider);
+      const stamped: PlayerProfileData = {
+        ...profileData,
+        providerId: chosenProvider,
+        syncedAt: profileData.syncedAt || new Date().toISOString(),
+      };
       setLivePlayerProfiles((prev) => ({
         ...prev,
-        [account.id]: profileData,
-        [idKey]: profileData,
+        [account.id]: stamped,
+        [idKey]: stamped,
+        [scopedKey]: stamped,
       }));
       setAccountSyncErrors((prev) => {
         if (!prev[account.id]) return prev;
@@ -339,11 +364,21 @@ export default function App() {
   );
 
   const syncSingleAccountLive = useCallback(
-    async (acc: LinkedAccount, forceRefresh = false): Promise<PlayerProfileData | null> => {
+    async (
+      acc: LinkedAccount,
+      forceRefresh = false,
+      providerOverride?: string
+    ): Promise<PlayerProfileData | null> => {
+      const chosenProvider =
+        providerOverride ||
+        latestProfileRef.current.preferredApis[acc.gameId] ||
+        getDefaultProviderIdForGame(acc.gameId);
       const idKey = `${acc.gameId}:${acc.identifier.toLowerCase()}`;
-      const flightKey = `${acc.id}:${idKey}`;
+      const scopedKey = getProfileSyncCacheKey(acc.gameId, acc.identifier, chosenProvider);
+      const flightKey = `${acc.id}:${idKey}:${chosenProvider}`;
       if (!forceRefresh && inFlightSyncKeysRef.current.has(flightKey)) {
-        return livePlayerProfilesRef.current[acc.id] ?? livePlayerProfilesRef.current[idKey] ?? null;
+        const existing = livePlayerProfilesRef.current[acc.id] ?? livePlayerProfilesRef.current[scopedKey];
+        return isProfileSyncedWithProvider(existing, acc.gameId, chosenProvider) ? existing : null;
       }
 
       inFlightSyncKeysRef.current.add(flightKey);
@@ -405,54 +440,98 @@ export default function App() {
           name: preferredNameHint,
           avatar: resolvedAvatar,
           region: acc.region,
+          provider: chosenProvider,
           forceRefresh,
         });
 
+        // Guard against stale responses if the user switched API provider while this request was in flight
+        const currentProviderNow =
+          latestProfileRef.current.preferredApis[acc.gameId] ||
+          getDefaultProviderIdForGame(acc.gameId);
+        if (currentProviderNow !== chosenProvider) {
+          return null;
+        }
+
         if (livePlayer) {
+          const stamped: PlayerProfileData = {
+            ...livePlayer,
+            providerId: livePlayer.providerId || chosenProvider,
+            syncedAt: livePlayer.syncedAt || new Date().toISOString(),
+          };
           const updatedIdKey = `${acc.gameId}:${acc.identifier.toLowerCase()}`;
-          const canonicalKey = `${acc.gameId}:${livePlayer.displayName.toLowerCase()}`;
+          const canonicalKey = getProfileSyncCacheKey(
+            acc.gameId,
+            stamped.displayName,
+            chosenProvider
+          );
           setLivePlayerProfiles((prev) => ({
             ...prev,
-            [acc.id]: livePlayer,
-            [updatedIdKey]: livePlayer,
-            [canonicalKey]: livePlayer,
+            [acc.id]: stamped,
+            [updatedIdKey]: stamped,
+            [scopedKey]: stamped,
+            [canonicalKey]: stamped,
           }));
 
           const hours =
-            livePlayer.totalPlaytimeSeconds > 0
-              ? Number((livePlayer.totalPlaytimeSeconds / 3600).toFixed(1))
+            stamped.totalPlaytimeSeconds > 0
+              ? Number((stamped.totalPlaytimeSeconds / 3600).toFixed(1))
               : 0;
 
           const patch: Partial<LinkedAccount> = {
-            displayName: livePlayer.displayName || acc.displayName,
-            region: livePlayer.region || acc.region,
-            rankLabel: livePlayer.rankLabel || 'Unranked',
-            lpOrRating: livePlayer.lpOrRating || 'API',
+            displayName: stamped.displayName || acc.displayName,
+            region: stamped.region || acc.region,
+            rankLabel: stamped.rankLabel || 'Unranked',
+            lpOrRating: stamped.lpOrRating || 'API',
             winRate:
-              Number.isFinite(livePlayer.winRate) && livePlayer.totalMatches > 0
-                ? Number(livePlayer.winRate.toFixed(1))
+              Number.isFinite(stamped.winRate) && stamped.totalMatches > 0
+                ? Number(stamped.winRate.toFixed(1))
                 : 0,
             avgKda:
-              Number.isFinite(livePlayer.avgKda) && livePlayer.totalMatches > 0
-                ? Number(livePlayer.avgKda.toFixed(2))
+              Number.isFinite(stamped.avgKda) && stamped.totalMatches > 0
+                ? Number(stamped.avgKda.toFixed(2))
                 : 0,
-            recentMatchesCount: livePlayer.totalMatches,
+            recentMatchesCount: stamped.totalMatches,
             hoursPlayed30d: hours,
           };
 
           setProfile((prev) => {
             const norm = normalizeCookieProfile(prev);
-            const nextProfiles = (norm.profiles ?? []).map((p) => ({
-              ...p,
-              linkedAccounts: p.linkedAccounts.map((item) =>
-                item.id === acc.id ? { ...item, ...patch } : item
-              ),
-            }));
+            const resolvedCleanName =
+              stamped.displayName && !isSyntheticSteamDisplayName(stamped.displayName)
+                ? stamped.displayName.split('#')[0].trim()
+                : '';
+            const nextProfiles = (norm.profiles ?? []).map((p) => {
+              const hasAccount = p.linkedAccounts.some((item) => item.id === acc.id);
+              const shouldUpgradeProfileName =
+                hasAccount &&
+                Boolean(resolvedCleanName) &&
+                (p.name.trim() === acc.identifier.trim() ||
+                  p.name.trim() === acc.identifier.replace(/^steam:/i, '').trim() ||
+                  isSyntheticSteamDisplayName(p.name));
+              return {
+                ...p,
+                name: shouldUpgradeProfileName ? resolvedCleanName : p.name,
+                linkedAccounts: p.linkedAccounts.map((item) =>
+                  item.id === acc.id ? { ...item, ...patch } : item
+                ),
+              };
+            });
             return normalizeCookieProfile({ ...norm, profiles: nextProfiles });
           });
 
-          return livePlayer;
+          return stamped;
         }
+
+        // Clear any stale profile from a previous provider so mismatched API data is never retained
+        setLivePlayerProfiles((prev) => {
+          const existing = prev[acc.id];
+          if (!existing || isProfileSyncedWithProvider(existing, acc.gameId, chosenProvider)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[acc.id];
+          return next;
+        });
 
         setAccountSyncErrors((prev) => ({
           ...prev,
@@ -495,25 +574,53 @@ export default function App() {
     []
   );
 
-  // Automatically fetch live API profiles for all linked accounts of the active profile on load or addition
-  const activeAccountsSyncSignature = useMemo(
-    () => activeAccounts.map((a) => `${a.id}:${a.gameId}:${a.identifier}:${a.region}`).join('|'),
-    [activeAccounts]
+  // Automatically fetch live API profiles for ALL linked accounts across saved profiles (active + friends)
+  // and immediately re-sync whenever the user switches the chosen API provider for any game!
+  const allSavedAccounts = useMemo(() => {
+    const seen = new Set<string>();
+    const list: LinkedAccount[] = [];
+    for (const acc of activeAccounts) {
+      if (!seen.has(acc.id)) {
+        seen.add(acc.id);
+        list.push(acc);
+      }
+    }
+    for (const p of profiles) {
+      for (const acc of p.linkedAccounts) {
+        if (!seen.has(acc.id)) {
+          seen.add(acc.id);
+          list.push(acc);
+        }
+      }
+    }
+    return list;
+  }, [activeAccounts, profiles]);
+
+  const allAccountsSyncSignature = useMemo(
+    () =>
+      allSavedAccounts
+        .map((a) => `${a.id}:${a.gameId}:${a.identifier}:${a.region}`)
+        .join('|'),
+    [allSavedAccounts]
   );
 
   useEffect(() => {
-    if (activeAccounts.length === 0) return;
-    for (const acc of activeAccounts) {
-      const idKey = `${acc.gameId}:${acc.identifier.toLowerCase()}`;
-      const alreadyLoaded =
-        Boolean(livePlayerProfilesRef.current[acc.id]) ||
-        Boolean(livePlayerProfilesRef.current[idKey]);
-      if (!alreadyLoaded) {
-        void syncSingleAccountLive(acc, false);
+    if (allSavedAccounts.length === 0) return;
+    for (const acc of allSavedAccounts) {
+      const chosenProvider =
+        normalizedProfile.preferredApis[acc.gameId] || getDefaultProviderIdForGame(acc.gameId);
+      const cachedForAccount = livePlayerProfilesRef.current[acc.id];
+      const alreadySyncedWithChosenApi = isProfileSyncedWithProvider(
+        cachedForAccount,
+        acc.gameId,
+        chosenProvider
+      );
+      if (!alreadySyncedWithChosenApi) {
+        void syncSingleAccountLive(acc, false, chosenProvider);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeAccountsSyncSignature, syncSingleAccountLive]);
+  }, [allAccountsSyncSignature, preferredApisSignature, syncSingleAccountLive]);
 
   /**
    * Re-runs live public APIs for every linked account in the active profile right after
@@ -788,6 +895,9 @@ export default function App() {
               onSelectProfile={handleSelectProfile}
               liveCatalogs={liveCatalogs}
               livePlayerProfiles={livePlayerProfiles}
+              syncingAccountIds={syncingAccountIds}
+              preferredApis={normalizedProfile.preferredApis}
+              onRefreshAccounts={handleFinishAndSyncAccounts}
               themeMode={normalizedProfile.themeMode}
               onSelectGame={(gameId) => {
                 setPendingInspectPlayer(null);

@@ -24,6 +24,8 @@ import {
   buildLocalPlayerProfile,
   buildMatchMultiSeriesTimeline,
   buildOpggProfileUrl,
+  parseOpggChampionMetaDetail,
+  parseOpggLadderPayload,
   pickNextUnlinkedGameId,
   splitRiotIdInput,
   calculateKda,
@@ -33,12 +35,14 @@ import {
   classifyDeadlockShopTier,
   classifyLolShopGroup,
   comparePrincipalWithFriends,
+  computeAdaptiveSharpnessKernel,
   computeContrastRatio,
   computeCrossGameComparison,
   computeDeadlockLevelStats,
   computeMatchComparativeStats,
   computePlayerPlayHabits,
   computeProfileSummary,
+  computeRealWinrateTrend,
   computeRosterTiers,
   computeSquareStageSize,
   computeTrueMapRadiusPct,
@@ -52,11 +56,16 @@ import {
   formatLolPublicPatch,
   formatPlaytimeHours,
   getAbilityShapeMeta,
+  getDefaultProviderIdForGame,
+  getProfileSyncCacheKey,
   getRankEmblemUrl,
   getSupportedGamesSummary,
   inferLolChampionLanes,
+  isProfileSyncedWithProvider,
   isSyntheticSteamDisplayName,
   mapZScoreToTier,
+  mergeEnrichedMatches,
+  mergePaginatedMatches,
   DEADLOCK_MAP_DIAMETER_METERS,
   normalizeDeadlockAccountId,
   normalizeLolRegionToOpgg,
@@ -68,6 +77,7 @@ import {
   parsePatchBalanceChanges,
   parseSteamCommunityProfileXml,
   selectBestSteamSearchHit,
+  selectMatchesNeedingHydration,
   projectDeadlockObjectivePosition,
   projectDeadlockWorldCoords,
   rankApiProviders,
@@ -209,17 +219,20 @@ test('rankApiProviders deterministically selects the optimal keyless official AP
   assert.equal(dlRanked[0].isRecommended, true);
 });
 
-test('applyPerspectiveToTierEntry shifts metrics according to chosen API perspective', () => {
+test('applyPerspectiveToTierEntry preserves raw API metrics for neutral providers and never invents fake offsets', () => {
   const baseEntry = BUILTIN_GAMES.lol.tierList[0];
-  const official = BUILTIN_GAMES.lol.apiProviders[0];
-  const highElo = BUILTIN_GAMES.lol.apiProviders[2];
-
-  const officialView = applyPerspectiveToTierEntry(baseEntry, official);
-  const highEloView = applyPerspectiveToTierEntry(baseEntry, highElo);
-
-  assert.equal(officialView.winRate, baseEntry.winRate);
-  assert.notEqual(highEloView.winRate, officialView.winRate);
-  assert.ok(highEloView.kda > officialView.kda);
+  for (const provider of [
+    ...BUILTIN_GAMES.lol.apiProviders,
+    ...BUILTIN_GAMES.deadlock.apiProviders,
+  ]) {
+    assert.equal(provider.winrateOffset, 0);
+    assert.equal(provider.pickrateMultiplier, 1);
+    assert.equal(provider.kdaMultiplier, 1);
+    const unchanged = applyPerspectiveToTierEntry(baseEntry, provider);
+    assert.equal(unchanged.winRate, baseEntry.winRate);
+    assert.equal(unchanged.pickRate, baseEntry.pickRate);
+    assert.equal(unchanged.kda, baseEntry.kda);
+  }
 });
 
 test('cookie serialization and portable PC <-> Mobile #sync= hash roundtrip cleanly', () => {
@@ -394,7 +407,7 @@ test('computePlayerPlayHabits computes peak playing window, active session durat
   assert.ok(/19h|20h|21h/.test(habits.peakHoursLabel));
 });
 
-test('buildLocalPlayerProfile builds top heroes with playtime, preferred role, and recent performance series', () => {
+test('buildLocalPlayerProfile returns strictly honest linked-account snapshot with zero synthetic sessions or fake matches', () => {
   const profile = createSampleMultiProfile();
   const lolAcc = profile.linkedAccounts[0];
   const built = buildLocalPlayerProfile(
@@ -406,11 +419,10 @@ test('buildLocalPlayerProfile builds top heroes with playtime, preferred role, a
 
   assert.equal(built.gameId, 'lol');
   assert.equal(built.displayName, 'PlayerOne#BR1');
-  assert.ok(built.topHeroes.length >= 3);
-  assert.ok(built.topHeroes[0].timePlayedSeconds > 0);
-  assert.ok(built.preferredRole && built.preferredRole.length > 0);
-  assert.equal(built.performanceSeries.length, 8);
-  assert.ok(built.avgActiveSessionMinutes >= 60, `Expected multi-match session >= 60m, got ${built.avgActiveSessionMinutes}`);
+  assert.deepEqual(built.matches, []);
+  assert.deepEqual(built.topHeroes, []);
+  assert.deepEqual(built.performanceSeries, []);
+  assert.equal(built.avgActiveSessionMinutes, 0);
   assert.ok(built.rankImageUrl?.includes('ranked-mini-crests/diamond.svg'));
 });
 
@@ -1011,7 +1023,7 @@ test('computeRosterTiers applies LoL BanRate/PBI when useBanRate is enabled and 
   assert.equal(dlTiers['op-banned'].tierScore, dlTiers['same-no-ban'].tierScore);
 });
 
-test('buildAccountScopedMatches updates Sequência recente when switching profile or linked accounts and excludes unlinked games', () => {
+test('buildAccountScopedMatches strictly uses real fetched livePlayerProfiles and never fabricates synthetic matches', () => {
   const games = Object.values(BUILTIN_GAMES);
   const state = createSampleMultiProfile();
   const profiles = state.profiles ?? [];
@@ -1019,34 +1031,66 @@ test('buildAccountScopedMatches updates Sequência recente when switching profil
   const friendProfile = profiles[1];
   assert.ok(mainProfile && friendProfile);
 
-  const mainMatches = buildAccountScopedMatches(games, mainProfile.linkedAccounts, undefined, mainProfile.id);
-  const friendMatches = buildAccountScopedMatches(games, friendProfile.linkedAccounts, undefined, friendProfile.id);
+  // Without livePlayerProfiles, MUST return empty match lists (zero synthetic jitter or hardcoded game.matches)
+  const unsyncedMain = buildAccountScopedMatches(games, mainProfile.linkedAccounts, undefined, mainProfile.id);
+  assert.deepEqual(unsyncedMain.lol, []);
+  assert.deepEqual(unsyncedMain.deadlock, []);
+
+  // With distinct real fetched matches per profile, Sequência recente reflects each profile's real games
+  const makeLiveProfile = (
+    accId: string,
+    gameId: string,
+    results: Array<'win' | 'loss'>
+  ) => ({
+    ...buildLocalPlayerProfile(
+      mainProfile.linkedAccounts[0],
+      BUILTIN_GAMES[gameId as 'lol' | 'deadlock'],
+      null,
+      BUILTIN_GAMES[gameId as 'lol' | 'deadlock'].apiProviders[0]
+    ),
+    gameId,
+    matches: results.map((result, idx) => ({
+      ...BUILTIN_GAMES[gameId as 'lol' | 'deadlock'].matches[0],
+      id: `${accId}-real-${idx}`,
+      result,
+      timestampMs: Date.now() - idx * 3600_000,
+      isLiveApiMatch: true,
+    })),
+  });
+
+  const mainLiveMap = {
+    [mainProfile.linkedAccounts[0].id]: makeLiveProfile('main-lol', 'lol', ['win', 'win', 'loss', 'win']),
+    [mainProfile.linkedAccounts[1].id]: makeLiveProfile('main-dl', 'deadlock', ['win', 'loss', 'win', 'win']),
+  };
+  const friendLiveMap = {
+    [friendProfile.linkedAccounts[0].id]: makeLiveProfile('friend-lol', 'lol', ['loss', 'loss', 'win', 'loss']),
+    [friendProfile.linkedAccounts[1].id]: makeLiveProfile('friend-dl', 'deadlock', ['loss', 'win', 'loss', 'loss']),
+  };
+
+  const mainMatches = buildAccountScopedMatches(games, mainProfile.linkedAccounts, undefined, mainProfile.id, mainLiveMap);
+  const friendMatches = buildAccountScopedMatches(games, friendProfile.linkedAccounts, undefined, friendProfile.id, friendLiveMap);
 
   const mainComp = computeCrossGameComparison(games, mainProfile.linkedAccounts, mainMatches);
   const friendComp = computeCrossGameComparison(games, friendProfile.linkedAccounts, friendMatches);
 
   assert.equal(mainComp.recentForm.length, 8);
   assert.equal(friendComp.recentForm.length, 8);
-  assert.notEqual(
-    mainComp.recentForm.join(''),
-    friendComp.recentForm.join(''),
-    'Switching profiles must produce distinct Sequência recente streaks'
-  );
+  assert.notEqual(mainComp.recentForm.join(''), friendComp.recentForm.join(''));
 
   // If a profile only links Deadlock (no LoL account), LoL matches must NEVER leak into recentForm or matchesByGame
   const dlOnlyAccounts = mainProfile.linkedAccounts.filter((a) => a.gameId === 'deadlock');
-  const dlOnlyMatches = buildAccountScopedMatches(games, dlOnlyAccounts, undefined, 'dl-only-profile');
+  const dlOnlyMatches = buildAccountScopedMatches(games, dlOnlyAccounts, undefined, 'dl-only-profile', mainLiveMap);
   assert.equal(dlOnlyMatches.lol, undefined);
-  assert.ok((dlOnlyMatches.deadlock?.length ?? 0) >= 6);
+  assert.equal(dlOnlyMatches.deadlock?.length, 4);
   const dlComp = computeCrossGameComparison(games, dlOnlyAccounts, dlOnlyMatches);
   assert.equal(dlComp.perGame.length, 1);
   assert.equal(dlComp.perGame[0].gameId, 'deadlock');
-  assert.ok(dlComp.recentForm.length > 0);
+  assert.equal(dlComp.recentForm.length, 4);
 });
 
-test('Atlas exposes semantic version v0.8.2 and modular i18n registry with 100% EN & PT-BR coverage', () => {
-  assert.equal(ATLAS_VERSION, '0.8.2');
-  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.2');
+test('Atlas exposes semantic version v0.8.7 and modular i18n registry with 100% EN & PT-BR coverage', () => {
+  assert.equal(ATLAS_VERSION, '0.8.7');
+  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.7');
 
   const codes = REGISTERED_LOCALES.map((l) => l.code);
   assert.ok(codes.includes('pt-BR'));
@@ -1595,7 +1639,555 @@ test('parseOpggV3GamesPayload extracts real LoL items, trinket, 10 participants,
   assert.equal(p6.endIndex, 30);
 });
 
+test('selectMatchesNeedingHydration and mergeEnrichedMatches automatically detect & merge Page 2-6 unhydrated matches', () => {
+  const base = BUILTIN_GAMES.deadlock.matches[0];
+  const hydrated = { ...base, id: 'dl-1', rawMatchId: 1001, detailsLoaded: true };
+  const stubA = {
+    ...base,
+    id: 'dl-11',
+    rawMatchId: 1011,
+    detailsLoaded: false,
+    participants: [base.participants[0]],
+  };
+  const stubB = {
+    ...base,
+    id: 'dl-12',
+    rawMatchId: 1012,
+    detailsLoaded: false,
+    participants: [{ ...base.participants[0], items: [] }],
+  };
 
+  const needed = selectMatchesNeedingHydration([hydrated, stubA, stubB], new Set(['dl-12']));
+  assert.equal(needed.length, 1);
+  assert.equal(needed[0].id, 'dl-11');
+
+  const enrichedStubA = { ...stubA, detailsLoaded: true, participants: base.participants };
+  const merged = mergeEnrichedMatches([hydrated, stubA, stubB], { 'dl-11': enrichedStubA });
+  assert.equal(merged[1].detailsLoaded, true);
+  assert.equal(merged[1].participants.length, base.participants.length);
+  assert.equal(merged[2].detailsLoaded, false);
+});
+
+test('computeAdaptiveSharpnessKernel scales smoothly from 1x to 4x zoom while preserving unit luminance gain', () => {
+  const k1 = computeAdaptiveSharpnessKernel(1);
+  assert.equal(k1.active, false);
+  assert.equal(k1.strength, 0);
+
+  const k2 = computeAdaptiveSharpnessKernel(2.2);
+  const k4 = computeAdaptiveSharpnessKernel(4.0);
+  assert.equal(k2.active, true);
+  assert.equal(k4.active, true);
+  assert.ok(k4.strength > k2.strength);
+
+  // Sum of every 3x3 sharpening kernel must equal 1.0 so map brightness never shifts
+  for (const k of [k1, k2, k4]) {
+    const nums = k.kernelMatrix.split(/\s+/).map(Number);
+    assert.equal(nums.length, 9);
+    const sum = nums.reduce((acc, n) => acc + n, 0);
+    assert.ok(Math.abs(sum - 1) < 0.005, `Kernel sum must be ~1.0, got ${sum}`);
+  }
+});
+
+test('isBrowserCorsHost permits live static-mode LoL OP.GG v3 & Deadlock CDN hosts while blocking unknown hosts', () => {
+  assert.equal(isBrowserCorsHost('lol-api-summoner.op.gg'), true);
+  assert.equal(isBrowserCorsHost('lol-api-champion.op.gg'), true);
+  assert.equal(isBrowserCorsHost('assets-bucket.deadlock-api.com'), true);
+  assert.equal(isBrowserCorsHost('api.deadlock-api.com'), true);
+  assert.equal(isBrowserCorsHost('evil.example.com'), false);
+});
+
+test('provider-scoped profile sync keys invalidate stale provider snapshots on API switch', () => {
+  assert.equal(getDefaultProviderIdForGame('lol'), 'riot_ddragon');
+  assert.equal(getDefaultProviderIdForGame('deadlock'), 'deadlock_api');
+
+  const keyDdragon = getProfileSyncCacheKey('lol', 'acc-1', 'riot_ddragon');
+  const keyMeta = getProfileSyncCacheKey('lol', 'acc-1', 'meta_index');
+  assert.notEqual(keyDdragon, keyMeta);
+  assert.equal(getProfileSyncCacheKey('lol', 'acc-1'), keyDdragon);
+
+  const emptyHabits = computePlayerPlayHabits([]);
+  const mockProfile = {
+    gameId: 'lol',
+    identifier: 'frostty#last',
+    displayName: 'frostty#last',
+    region: 'BR1',
+    rankLabel: 'Platina IV',
+    lpOrRating: '93 PDL',
+    sourceMode: 'live-api' as const,
+    sourceLabel: 'Data Dragon + OP.GG v3',
+    providerId: 'riot_ddragon',
+    totalMatches: 30,
+    wins: 16,
+    losses: 14,
+    winRate: 53.3,
+    avgKda: 3.1,
+    avgKills: 8.2,
+    avgDeaths: 4.5,
+    avgAssists: 5.8,
+    totalPlaytimeSeconds: 54000,
+    avgActiveSessionMinutes: 60,
+    activeDaysPerWeek: 4,
+    preferredRole: 'Atirador',
+    peakHoursLabel: emptyHabits.peakHoursLabel,
+    activityBuckets: emptyHabits.activityBuckets,
+    topHeroes: [],
+    performanceSeries: [],
+    matches: [],
+  };
+
+  assert.equal(isProfileSyncedWithProvider(mockProfile, 'lol', 'riot_ddragon'), true);
+  assert.equal(isProfileSyncedWithProvider(mockProfile, 'lol', undefined), true);
+  assert.equal(isProfileSyncedWithProvider(mockProfile, 'lol', 'meta_index'), false);
+  assert.equal(isProfileSyncedWithProvider(mockProfile, 'lol', 'community_dragon'), false);
+  assert.equal(isProfileSyncedWithProvider(undefined, 'lol', 'riot_ddragon'), false);
+});
+
+test('computeRealWinrateTrend computes strictly real daily/weekly winrates with zero synthetic waves', () => {
+  const nowMs = Date.now();
+  const dayMs = 24 * 60 * 60 * 1000;
+  const baseLol = BUILTIN_GAMES.lol.matches[0];
+  const baseDl = BUILTIN_GAMES.deadlock.matches[0];
+
+  // Empty matches -> honest empty state (hasData = false, all null series)
+  const empty7d = computeRealWinrateTrend({}, ['lol', 'deadlock'], '7d', nowMs);
+  assert.equal(empty7d.hasData, false);
+  assert.equal(empty7d.totalSampledMatches, 0);
+  assert.equal(empty7d.rows.length, 7);
+  assert.ok(empty7d.rows.every((p) => p.lol === null && p.deadlock === null));
+
+  // Real matches across 7 days -> exact winrates per day bucket
+  const matchesByGame = {
+    lol: [
+      { ...baseLol, id: 'l1', result: 'win' as const, timestampMs: nowMs - 600_000 },
+      { ...baseLol, id: 'l2', result: 'loss' as const, timestampMs: nowMs - 1_200_000 },
+      { ...baseLol, id: 'l3', result: 'win' as const, timestampMs: nowMs - 2 * dayMs },
+    ],
+    deadlock: [
+      { ...baseDl, id: 'd1', result: 'win' as const, timestampMs: nowMs - 900_000 },
+      { ...baseDl, id: 'd2', result: 'win' as const, timestampMs: nowMs - 1_500_000 },
+    ],
+  };
+
+  const trend7d = computeRealWinrateTrend(matchesByGame, ['lol', 'deadlock'], '7d', nowMs);
+  assert.equal(trend7d.hasData, true);
+  assert.equal(trend7d.totalSampledMatches, 5);
+  const todayBucket = trend7d.rows[trend7d.rows.length - 1];
+  assert.equal(todayBucket.periodo, 'Hoje');
+  assert.equal(todayBucket.lol, 50); // 1W 1L today
+  assert.equal(todayBucket.deadlock, 100); // 2W 0L today
+
+  // 30d window aggregates into 5 real 6-day buckets
+  const trend30d = computeRealWinrateTrend(matchesByGame, ['lol', 'deadlock'], '30d', nowMs);
+  assert.equal(trend30d.hasData, true);
+  assert.equal(trend30d.rows.length, 5);
+  assert.equal(trend30d.totalSampledMatches, 5);
+});
+
+test('dashboard & profile summaries never fabricate hardcoded DPM, economy, or peak hours when live API matches are empty', () => {
+  const emptyHabits = computePlayerPlayHabits([]);
+  assert.equal(emptyHabits.peakHoursLabel, 'Sem dados');
+  assert.equal(emptyHabits.avgActiveSessionMinutes, 0);
+  assert.equal(emptyHabits.activeDaysPerWeek, 0);
+
+  const games = Object.values(BUILTIN_GAMES);
+  const linked = [
+    {
+      id: 'acc-lol-empty',
+      gameId: 'lol',
+      gameName: 'League of Legends',
+      platform: 'Riot ID' as const,
+      displayName: 'frostty#last',
+      identifier: 'frostty#last',
+      region: 'BR1',
+      rankLabel: 'Platina IV',
+      lpOrRating: '93 PDL',
+      winRate: 52.4,
+      avgKda: 3.1,
+      hoursPlayed30d: 120,
+      recentMatchesCount: 200,
+      addedAt: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+
+  // Passing empty matchesByGame must NOT fall back to BUILTIN_GAMES.lol.matches or hardcoded baselines
+  const cross = computeCrossGameComparison(games, linked, {});
+  assert.equal(cross.perGame.length, 1);
+  assert.equal(cross.perGame[0].avgDamagePerMin, 0);
+  assert.equal(cross.perGame[0].avgEconomyPerMin, 0);
+  assert.equal(cross.recentForm.length, 0);
+
+  // computeProfileSummary without live matches returns 0 DPM/economy; with live matches computes exact real averages
+  const profile = {
+    id: 'main',
+    name: 'Principal',
+    role: 'main' as const,
+    linkedAccounts: linked,
+    createdAt: '2026-12-01T00:00:00.000Z',
+  };
+  const summaryNoLive = computeProfileSummary(profile, games, {});
+  assert.equal(summaryNoLive.avgDamagePerMin, 0);
+  assert.equal(summaryNoLive.avgEconomyPerMin, 0);
+
+  const realMatch = {
+    ...BUILTIN_GAMES.lol.matches[0],
+    durationSec: 1800,
+    damagePerMin: 1000,
+    resourcePerMin: 500,
+  };
+  const matchHabits = computePlayerPlayHabits([
+    { startTimestampMs: realMatch.timestampMs, durationSeconds: realMatch.durationSec },
+  ]);
+  const liveProfile = {
+    gameId: 'lol',
+    identifier: 'frostty#last',
+    displayName: 'frostty#last',
+    region: 'BR1',
+    rankLabel: 'Platina IV',
+    lpOrRating: '93 PDL',
+    sourceMode: 'live-api' as const,
+    sourceLabel: 'Data Dragon + OP.GG v3',
+    providerId: 'riot_ddragon',
+    totalMatches: 1,
+    wins: 1,
+    losses: 0,
+    winRate: 100,
+    avgKda: 4.0,
+    avgKills: 10,
+    avgDeaths: 2,
+    avgAssists: 6,
+    totalPlaytimeSeconds: 1800,
+    avgActiveSessionMinutes: matchHabits.avgActiveSessionMinutes,
+    activeDaysPerWeek: matchHabits.activeDaysPerWeek,
+    preferredRole: 'Atirador',
+    peakHoursLabel: matchHabits.peakHoursLabel,
+    activityBuckets: matchHabits.activityBuckets,
+    topHeroes: [],
+    performanceSeries: [],
+    matches: [realMatch],
+  };
+  const summaryWithLive = computeProfileSummary(profile, games, {
+    'acc-lol-empty': liveProfile,
+  });
+  assert.equal(summaryWithLive.avgDamagePerMin, 1000);
+  assert.equal(summaryWithLive.avgEconomyPerMin, 500);
+
+  const friendProfile = {
+    id: 'friend-1',
+    name: 'Amigo',
+    role: 'friend' as const,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    linkedAccounts: [
+      {
+        ...linked[0],
+        id: 'acc-friend-lol',
+        displayName: 'Amigo#BR1',
+        identifier: 'Amigo#BR1',
+        winRate: 49.0,
+        avgKda: 2.5,
+      },
+    ],
+  };
+  const comparison = comparePrincipalWithFriends([profile, friendProfile], games, {
+    'acc-lol-empty': liveProfile,
+  });
+  assert.equal(comparison.principal?.avgDamagePerMin, 1000);
+  assert.equal(comparison.friends[0].friend.avgDamagePerMin, 0);
+});
+
+test('parseOpggV3GamesPayload resolves evolved/quest/Arena items via extraItemsById, item0..item6 fallback, and Arena multi-team opponents', () => {
+  const heroes = [
+    { ...BUILTIN_GAMES.lol.tierList[0], id: 'aatrox', numericId: 266, name: 'Aatrox', assetKey: 'Aatrox', role: 'Topo' },
+    { ...BUILTIN_GAMES.lol.tierList[1], id: 'ahri', numericId: 103, name: 'Ahri', assetKey: 'Ahri', role: 'Meio' },
+    { ...BUILTIN_GAMES.lol.tierList[2], id: 'ezreal', numericId: 81, name: 'Ezreal', assetKey: 'Ezreal', role: 'Atirador' },
+    { ...BUILTIN_GAMES.lol.tierList[3], id: 'yasuo', numericId: 157, name: 'Yasuo', assetKey: 'Yasuo', role: 'Meio' },
+  ];
+  const extraItemsById = {
+    '3040': { name: 'Abraço de Seraph', iconUrl: 'https://ddragon.leagueoflegends.com/cdn/16.24.1/img/item/3040.png', cost: 2900 },
+    '3042': { name: 'Muramana', iconUrl: 'https://ddragon.leagueoflegends.com/cdn/16.24.1/img/item/3042.png', cost: 2900 },
+    '2010': { name: 'Biscoito da Eternidade', iconUrl: 'https://ddragon.leagueoflegends.com/cdn/16.24.1/img/item/2010.png', cost: 0 },
+    '3340': { name: 'Sentinela Invisível', iconUrl: 'https://ddragon.leagueoflegends.com/cdn/16.24.1/img/item/3340.png', cost: 0 },
+  };
+
+  const games = [
+    // Arena multi-team game (team_key = SENTINEL vs PORO & KRUG) + Arena 22xxxx item IDs + stats.item0..item6 fallback
+    {
+      id: 'KR_ARENA_999',
+      created_at: '2026-12-10T18:00:00Z',
+      game_length_second: 1120,
+      game_type: 'ARENA',
+      participants: [
+        {
+          summoner: { game_name: 'Hide on bush', tagline: 'KR1', puuid: 'puuid-faker' },
+          team_key: 'SENTINEL',
+          champion_id: 103,
+          position: 'NONE',
+          items: [223040, 2010, 0, 0, 0, 0],
+          trinket_item: 3340,
+          stats: { kill: 10, death: 2, assist: 5, total_damage_dealt_to_champions: 32000, gold_earned: 15000, result: 'WIN' },
+        },
+        {
+          summoner: { game_name: 'AllyDuo', tagline: 'KR1', puuid: 'puuid-ally' },
+          team_key: 'SENTINEL',
+          champion_id: 266,
+          position: 'NONE',
+          // Exercise stats.item0..item6 fallback when p.items is empty
+          items: [],
+          stats: { kill: 5, death: 3, assist: 8, total_damage_dealt_to_champions: 24000, gold_earned: 14500, item0: 3042, item6: 3340, result: 'WIN' },
+        },
+        {
+          summoner: { game_name: 'EnemyOne', tagline: 'KR1', puuid: 'puuid-e1' },
+          team_key: 'PORO',
+          champion_id: 81,
+          position: 'NONE',
+          items: [3042],
+          trinket_item: 3340,
+          stats: { kill: 9, death: 4, assist: 3, total_damage_dealt_to_champions: 27000, gold_earned: 13800, result: 'LOSE' },
+        },
+        {
+          summoner: { game_name: 'EnemyTwo', tagline: 'KR1', puuid: 'puuid-e2' },
+          team_key: 'KRUG',
+          champion_id: 157,
+          position: 'NONE',
+          items: [3040],
+          trinket_item: 3340,
+          stats: { kill: 6, death: 5, assist: 4, total_damage_dealt_to_champions: 21000, gold_earned: 12900, result: 'LOSE' },
+        },
+      ],
+    },
+  ];
+
+  const parsed = parseOpggV3GamesPayload(games, {
+    targetRiotId: 'Hideonbush#KR1', // verifies whitespace-normalized Riot ID matching even without PUUID
+    opggRegion: 'kr',
+    riotRegion: 'KR',
+    patch: '26.24',
+    ddragonVersion: '16.24.1',
+    heroes,
+    catalogItems: [],
+    extraItemsById,
+  });
+
+  assert.equal(parsed.matches.length, 1);
+  const match = parsed.matches[0];
+  assert.equal(match.detailsLoaded, true);
+  assert.equal(match.rawMatchId, 'KR_ARENA_999');
+  assert.equal(match.teamAName, 'Seu Time');
+  assert.equal(match.teamBName, 'Adversários');
+
+  const teamA = match.participants.filter((p) => p.team === 'teamA');
+  const teamB = match.participants.filter((p) => p.team === 'teamB');
+  assert.equal(teamA.length, 2, 'Arena squad must contain the player and ally');
+  assert.equal(teamB.length, 2, 'Arena opponents from PORO and KRUG must populate teamB');
+
+  const me = teamA.find((p) => p.isCurrentUser);
+  assert.ok(me);
+  assert.equal(me.items[0].name, 'Abraço de Seraph');
+  assert.equal(me.items[1].name, 'Biscoito da Eternidade');
+  assert.equal(me.trinket?.name, 'Sentinela Invisível');
+
+  const ally = teamA.find((p) => !p.isCurrentUser);
+  assert.ok(ally);
+  assert.equal(ally.items[0].name, 'Muramana');
+  assert.equal(ally.trinket?.name, 'Sentinela Invisível');
+});
+
+test('mergePaginatedMatches and selectMatchesNeedingHydration keep paginated LoL matches complete and deduplicated', () => {
+  const base = BUILTIN_GAMES.lol.matches[0];
+  const p1 = { ...base, id: 'lol-live-1', rawMatchId: 'BR1_1', detailsLoaded: true };
+  const stubP2 = {
+    ...base,
+    id: 'lol-live-2',
+    rawMatchId: 'BR1_2',
+    detailsLoaded: false,
+    participants: [base.participants[0]],
+  };
+  const hydratedP2 = {
+    ...base,
+    id: 'lol-live-2',
+    rawMatchId: 'BR1_2',
+    detailsLoaded: true,
+    participants: base.participants,
+  };
+  const p7 = { ...base, id: 'lol-live-31', rawMatchId: 'BR1_31', detailsLoaded: true };
+
+  // selectMatchesNeedingHydration catches LoL string rawMatchId stubs with <2 participants
+  const needs = selectMatchesNeedingHydration([p1, stubP2], new Set());
+  assert.deepEqual(
+    needs.map((m) => m.id),
+    ['lol-live-2']
+  );
+
+  // mergePaginatedMatches upgrades incomplete stubs and appends older pages without duplicating IDs
+  const merged = mergePaginatedMatches([p1, stubP2], [hydratedP2, p7]);
+  assert.deepEqual(
+    merged.map((m) => m.id),
+    ['lol-live-1', 'lol-live-2', 'lol-live-31']
+  );
+  assert.equal(merged[1].participants.length, base.participants.length);
+  assert.equal(merged[1].detailsLoaded, true);
+});
+
+test('parseOpggLadderPayload maps live OP.GG Challenger ladder entries accurately and returns [] on empty input', () => {
+  const heroes = [
+    { ...BUILTIN_GAMES.lol.tierList[0], id: 'ahri', numericId: 103, name: 'Ahri', portraitUrl: 'https://ddragon.example/Ahri.png' },
+    { ...BUILTIN_GAMES.lol.tierList[0], id: 'sylas', numericId: 517, name: 'Sylas', portraitUrl: 'https://ddragon.example/Sylas.png' },
+  ];
+
+  const entries = parseOpggLadderPayload(
+    {
+      data: [
+        {
+          rank: 1,
+          summoner: {
+            game_name: 'RealChallenger',
+            tagline: 'BR1',
+            league_stats: [
+              {
+                game_type: 'SOLORANKED',
+                tier_info: { tier: 'CHALLENGER', division: 1, lp: 1945 },
+                win: 140,
+                lose: 80,
+              },
+            ],
+            most_champions: {
+              champion_stats: [
+                { id: 103, play: 42, win: 28, lose: 14 },
+                { id: 517, play: 30, win: 19, lose: 11 },
+              ],
+            },
+          },
+        },
+      ],
+    },
+    'BR1',
+    heroes
+  );
+
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].rank, 1);
+  assert.equal(entries[0].accountName, 'RealChallenger#BR1');
+  assert.equal(entries[0].rankLabel, 'Desafiante');
+  assert.equal(entries[0].badgeLevel, 10);
+  assert.equal(entries[0].winRate, 63.6);
+  assert.equal(entries[0].lpOrRating, '1.945 PDL');
+  assert.deepEqual(entries[0].topHeroNames, ['Ahri', 'Sylas']);
+
+  assert.deepEqual(parseOpggLadderPayload(null, 'BR1', heroes), []);
+});
+
+test('parseOpggChampionMetaDetail builds 100% real builds, runes, skill order, and lane counters with zero fabrication', () => {
+  const itemsById = new Map([
+    ['1056', { id: '1056', name: 'Anel de Doran', cost: 400, category: 'Inicial', tags: [], summary: '', stats: {}, iconUrl: 'https://ddragon.example/1056.png' }],
+    ['3020', { id: '3020', name: 'Sapatos do Feiticeiro', cost: 1100, category: 'Botas', tags: ['Boots'], summary: '', stats: {}, iconUrl: 'https://ddragon.example/3020.png' }],
+    ['3118', { id: '3118', name: 'Malevolência', cost: 2700, category: 'Lendário', tags: [], summary: '', stats: {}, iconUrl: 'https://ddragon.example/3118.png' }],
+    ['4645', { id: '4645', name: 'Chama Sombria', cost: 3200, category: 'Lendário', tags: [], summary: '', stats: {}, iconUrl: 'https://ddragon.example/4645.png' }],
+    ['3157', { id: '3157', name: 'Ampulheta de Zhonya', cost: 3250, category: 'Lendário', tags: [], summary: '', stats: {}, iconUrl: 'https://ddragon.example/3157.png' }],
+    ['3089', { id: '3089', name: 'Capuz da Morte de Rabadon', cost: 3600, category: 'Lendário', tags: [], summary: '', stats: {}, iconUrl: 'https://ddragon.example/3089.png' }],
+  ]);
+
+  const runeTrees = [
+    {
+      id: 8100,
+      key: 'Domination',
+      icon: 'perk-images/Styles/7200_Domination.png',
+      name: 'Dominação',
+      slots: [
+        { runes: [{ id: 8112, name: 'Eletrocutar', icon: 'perk-images/Styles/Domination/Electrocute/Electrocute.png', shortDesc: 'Dano explosivo' }] },
+        { runes: [{ id: 8139, name: 'Gosto de Sangue', icon: 'perk-images/Styles/Domination/TasteOfBlood/GreenTerror_TasteOfBlood.png', shortDesc: 'Cura' }] },
+        { runes: [{ id: 8140, name: 'Sexto Sentido', icon: 'perk-images/Styles/Domination/SixthSense/SixthSense.png', shortDesc: 'Visão' }] },
+        { runes: [{ id: 8106, name: 'Caça Suprema', icon: 'perk-images/Styles/Domination/UltimateHunter/UltimateHunter.png', shortDesc: 'CDR ult' }] },
+      ],
+    },
+    {
+      id: 8200,
+      key: 'Sorcery',
+      icon: 'perk-images/Styles/7202_Sorcery.png',
+      name: 'Feitiçaria',
+      slots: [
+        { runes: [] },
+        { runes: [{ id: 8226, name: 'Faixa de Fluxo de Mana', icon: 'perk-images/Styles/Sorcery/ManaflowBand/ManaflowBand.png', shortDesc: 'Mana' }] },
+        { runes: [{ id: 8210, name: 'Transcendência', icon: 'perk-images/Styles/Sorcery/Transcendence/Transcendence.png', shortDesc: 'Aceleração' }] },
+      ],
+    },
+  ];
+
+  const heroesByNumericId = new Map([
+    [711, { ...BUILTIN_GAMES.lol.tierList[0], id: 'vex', numericId: 711, name: 'Vex', portraitUrl: 'https://ddragon.example/Vex.png' }],
+    [55, { ...BUILTIN_GAMES.lol.tierList[0], id: 'katarina', numericId: 55, name: 'Katarina', portraitUrl: 'https://ddragon.example/Katarina.png' }],
+  ]);
+
+  const parsed = parseOpggChampionMetaDetail(
+    {
+      data: {
+        starter_items: [{ ids: [1056], play: 8000, win: 4100 }],
+        boots: [{ ids: [3020], play: 7000, win: 3650 }],
+        core_items: [
+          { ids: [3118, 4645, 3157], play: 6000, win: 3180, pick_rate: 0.14 },
+          { ids: [3118, 4645, 3089], play: 2000, win: 1120, pick_rate: 0.05 },
+        ],
+        last_items: [{ ids: [3089], play: 3500, win: 1950 }, { ids: [3157], play: 3200, win: 1700 }],
+        runes: [
+          {
+            id: 8112,
+            primary_page_id: 8100,
+            primary_rune_ids: [8112, 8139, 8140, 8106],
+            secondary_page_id: 8200,
+            secondary_rune_ids: [8226, 8210],
+            stat_mod_ids: [5005, 5008, 5001],
+            play: 5000,
+            win: 2650,
+          },
+        ],
+        skills: [
+          { order: ['W', 'Q', 'E', 'Q', 'Q', 'R', 'Q', 'W', 'Q', 'W', 'R', 'W', 'W', 'E', 'E'], play: 4500, win: 2450 },
+        ],
+        counters: [
+          { champion_id: 55, play: 1200, win: 612 }, // 51.0%
+          { champion_id: 711, play: 900, win: 414 }, // 46.0% (harder counter)
+        ],
+      },
+    },
+    {
+      championName: 'Ahri',
+      position: 'mid',
+      patch: '26.24',
+      itemsById,
+      runeTrees,
+      heroesByNumericId,
+    }
+  );
+
+  // Highest winrate core (1120/2000 = 56.0%) must rank #1 in winrate category; most played (6000) #1 in popular
+  const wrBuilds = parsed.builds.filter((b) => b.category === 'winrate');
+  const popBuilds = parsed.builds.filter((b) => b.category === 'popular');
+  assert.equal(wrBuilds.length, 2);
+  assert.equal(popBuilds.length, 2);
+  assert.equal(wrBuilds[0].winRate, 56.0);
+  assert.equal(wrBuilds[0].matches, 2000);
+  assert.equal(popBuilds[0].matches, 6000);
+  assert.equal(popBuilds[0].winRate, 53.0);
+  assert.equal(wrBuilds[0].runes?.keystone, 'Eletrocutar');
+  assert.deepEqual(wrBuilds[0].runes?.shards, ['+10% Vel. de Ataque', '+9 Força Adaptativa', '+10–180 Vida Escalável']);
+  assert.equal(wrBuilds[0].abilityOrder?.[0], 'W');
+
+  // Hardest counter (lowest winrate = Vex 46.0%) must appear first
+  assert.equal(parsed.counters.length, 2);
+  assert.equal(parsed.counters[0].name, 'Vex');
+  assert.equal(parsed.counters[0].winRate, 46.0);
+  assert.equal(parsed.counters[0].matches, 900);
+
+  // Empty payload must honestly return empty builds & counters
+  const emptyParsed = parseOpggChampionMetaDetail(null, {
+    championName: 'Ahri',
+    position: 'mid',
+    patch: '26.24',
+    itemsById,
+    runeTrees,
+    heroesByNumericId,
+  });
+  assert.deepEqual(emptyParsed.builds, []);
+  assert.deepEqual(emptyParsed.counters, []);
+});
 
 
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -17,6 +17,7 @@ import {
   AlertCircle,
   ArrowLeft,
   Clock,
+  Database,
   ExternalLink,
   Loader2,
   Plus,
@@ -29,15 +30,22 @@ import {
 import {
   buildOpggProfileUrl,
   formatPlaytimeHours,
+  getProfileSyncCacheKey,
+  isProfileSyncedWithProvider,
   isSyntheticSteamDisplayName,
+  mergeEnrichedMatches,
+  mergePaginatedMatches,
   normalizeDeadlockAccountId,
   parseLolPlayerQuery,
   selectBestSteamSearchHit,
+  selectMatchesNeedingHydration,
   steamAccountIdToProfileUrl,
 } from '../lib/analytics';
 import {
   fetchDeadlockMatchDetails,
+  fetchDeadlockMatchesBatch,
   fetchGamePlayerProfile,
+  fetchLolPlayerMatchesPage,
   searchGamePlayers,
 } from '../lib/gameRegistry';
 import type {
@@ -120,6 +128,13 @@ export function PlayerProfileView({
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [expandingMatchId, setExpandingMatchId] = useState<string | null>(null);
   const [enrichedMatchesById, setEnrichedMatchesById] = useState<Record<string, MatchRecord>>({});
+  const [extraLoadedMatches, setExtraLoadedMatches] = useState<MatchRecord[]>([]);
+  const [nextMatchCursor, setNextMatchCursor] = useState<string | null>(null);
+  const [loadingMoreMatches, setLoadingMoreMatches] = useState(false);
+  const [loadingMatchIds, setLoadingMatchIds] = useState<Record<string, boolean>>({});
+  const inFlightMatchIdsRef = useRef<Set<string>>(new Set());
+  const attemptedLolHydrationIdsRef = useRef<Set<string>>(new Set());
+  const activeProfileIdRef = useRef<string | null>(null);
   const requestSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
 
@@ -139,6 +154,12 @@ export function PlayerProfileView({
     setAvatarFailed(false);
     setExpandingMatchId(null);
     setEnrichedMatchesById({});
+    setExtraLoadedMatches([]);
+    setNextMatchCursor(null);
+    setLoadingMoreMatches(false);
+    setLoadingMatchIds({});
+    inFlightMatchIdsRef.current.clear();
+    attemptedLolHydrationIdsRef.current.clear();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [game.id]);
 
@@ -190,15 +211,22 @@ export function PlayerProfileView({
     [linkedAccounts, selectedAccountId]
   );
 
-  // Resolve real live-fetched profile for the active linked account (NEVER hardcoded file matches!)
+  // Resolve real live-fetched profile strictly matching the active chosen API provider (NEVER hardcoded file matches or stale provider data!)
   const liveLinkedProfile = useMemo(() => {
     if (!activeLinkedAccount || !livePlayerProfiles) return null;
-    return (
+    const scopedKey = getProfileSyncCacheKey(
+      game.id,
+      activeLinkedAccount.identifier,
+      activeProvider.id
+    );
+    const candidate =
+      livePlayerProfiles[scopedKey] ??
       livePlayerProfiles[activeLinkedAccount.id] ??
       livePlayerProfiles[`${game.id}:${activeLinkedAccount.identifier.toLowerCase()}`] ??
-      null
-    );
-  }, [activeLinkedAccount, livePlayerProfiles, game.id]);
+      null;
+    if (!candidate) return null;
+    return isProfileSyncedWithProvider(candidate, game.id, activeProvider.id) ? candidate : null;
+  }, [activeLinkedAccount, livePlayerProfiles, game.id, activeProvider.id]);
 
   const activeAccountSyncError = activeLinkedAccount
     ? accountSyncErrors?.[activeLinkedAccount.id] ?? null
@@ -231,27 +259,273 @@ export function PlayerProfileView({
   }, [game.id, displayedProfile]);
 
   useEffect(() => {
+    activeProfileIdRef.current = displayedProfile?.identifier ?? null;
     setAvatarFailed(false);
     setEnrichedMatchesById({});
+    setExtraLoadedMatches([]);
+    setNextMatchCursor(displayedProfile?.nextMatchCursor ?? null);
+    setLoadingMoreMatches(false);
     setExpandingMatchId(null);
-  }, [displayedProfile?.identifier, displayedProfile?.avatarUrl]);
+    setLoadingMatchIds({});
+    inFlightMatchIdsRef.current.clear();
+    attemptedLolHydrationIdsRef.current.clear();
+  }, [
+    displayedProfile?.identifier,
+    displayedProfile?.avatarUrl,
+    displayedProfile?.providerId,
+    displayedProfile?.syncedAt,
+    displayedProfile?.nextMatchCursor,
+  ]);
 
-  const resolvedMatches = useMemo(() => {
-    const base = displayedProfile?.matches ?? [];
-    if (Object.keys(enrichedMatchesById).length === 0) return base;
-    return base.map((m) => enrichedMatchesById[m.id] ?? m);
-  }, [displayedProfile?.matches, enrichedMatchesById]);
+  const combinedProfileMatches = useMemo(
+    () => mergePaginatedMatches(displayedProfile?.matches ?? [], extraLoadedMatches),
+    [displayedProfile?.matches, extraLoadedMatches]
+  );
 
-  const handleExpandMatch = async (match: MatchRecord) => {
+  const resolvedMatches = useMemo(
+    () => mergeEnrichedMatches(combinedProfileMatches, enrichedMatchesById),
+    [combinedProfileMatches, enrichedMatchesById]
+  );
+
+  const handleLoadMoreMatches = useCallback(async () => {
     if (
-      game.id !== 'deadlock' ||
-      !match.rawMatchId ||
-      match.detailsLoaded ||
-      enrichedMatchesById[match.id]
+      game.id !== 'lol' ||
+      !displayedProfile?.identifier ||
+      !nextMatchCursor ||
+      loadingMoreMatches
     ) {
       return;
     }
-    const targetIdentifier = displayedProfile?.identifier;
+    const profileIdSnapshot = displayedProfile.identifier;
+    const cursorSnapshot = nextMatchCursor;
+    setLoadingMoreMatches(true);
+    try {
+      const pageRes = await fetchLolPlayerMatchesPage(displayedProfile.identifier, {
+        region: displayedProfile.region,
+        provider: activeProvider.id,
+        puuid: displayedProfile.puuid,
+        endedAt: cursorSnapshot,
+        limit: 15,
+      });
+      if (activeProfileIdRef.current !== profileIdSnapshot) return;
+      if (pageRes && pageRes.matches.length > 0) {
+        setExtraLoadedMatches((prev) => mergePaginatedMatches(prev, pageRes.matches));
+        setNextMatchCursor(
+          pageRes.hasMore && pageRes.nextCursor && pageRes.nextCursor !== cursorSnapshot
+            ? pageRes.nextCursor
+            : null
+        );
+      } else {
+        setNextMatchCursor(null);
+      }
+    } finally {
+      if (activeProfileIdRef.current === profileIdSnapshot) {
+        setLoadingMoreMatches(false);
+      }
+    }
+  }, [
+    game.id,
+    displayedProfile?.identifier,
+    displayedProfile?.region,
+    displayedProfile?.puuid,
+    activeProvider.id,
+    nextMatchCursor,
+    loadingMoreMatches,
+  ]);
+
+  // Automatically hydrate Page 2+ matches so items & all allies/opponents appear seamlessly
+  // for BOTH Deadlock (batched match details) and League of Legends (live OP.GG v3 resync if any stub appears).
+  const handleVisibleMatchesChange = useCallback(
+    (visibleMatches: MatchRecord[]) => {
+      if (!displayedProfile?.identifier) return;
+
+      if (game.id === 'lol') {
+        const skipIds = new Set<string>([
+          ...Object.keys(enrichedMatchesById),
+          ...inFlightMatchIdsRef.current,
+          ...attemptedLolHydrationIdsRef.current,
+        ]);
+        const toHydrate = selectMatchesNeedingHydration(visibleMatches, skipIds);
+        if (toHydrate.length === 0) return;
+
+        const profileIdSnapshot = displayedProfile.identifier;
+        toHydrate.forEach((m) => {
+          inFlightMatchIdsRef.current.add(m.id);
+          attemptedLolHydrationIdsRef.current.add(m.id);
+        });
+        setLoadingMatchIds((prev) => {
+          const next = { ...prev };
+          toHydrate.forEach((m) => {
+            next[m.id] = true;
+          });
+          return next;
+        });
+
+        void fetchLolPlayerMatchesPage(displayedProfile.identifier, {
+          region: displayedProfile.region,
+          provider: activeProvider.id,
+          puuid: displayedProfile.puuid,
+          limit: Math.max(30, combinedProfileMatches.length),
+          forceRefresh: true,
+        })
+          .then((pageRes) => {
+            if (activeProfileIdRef.current !== profileIdSnapshot || !pageRes?.matches.length) {
+              return;
+            }
+            const fetchedById = new Map<string, MatchRecord>();
+            pageRes.matches.forEach((m) => fetchedById.set(m.id, m));
+            setEnrichedMatchesById((prev) => {
+              const next = { ...prev };
+              for (const stub of toHydrate) {
+                const full = fetchedById.get(stub.id);
+                if (full && full.participants.length >= 2) {
+                  next[stub.id] = { ...full, detailsLoaded: true };
+                }
+              }
+              return next;
+            });
+          })
+          .finally(() => {
+            toHydrate.forEach((m) => inFlightMatchIdsRef.current.delete(m.id));
+            setLoadingMatchIds((prev) => {
+              const next = { ...prev };
+              toHydrate.forEach((m) => {
+                delete next[m.id];
+              });
+              return next;
+            });
+          });
+        return;
+      }
+
+      if (game.id !== 'deadlock') return;
+      const skipIds = new Set<string>([
+        ...Object.keys(enrichedMatchesById),
+        ...inFlightMatchIdsRef.current,
+      ]);
+      const visibleToHydrate = selectMatchesNeedingHydration(visibleMatches, skipIds);
+      const isBackgroundPrefetch = visibleToHydrate.length === 0;
+      const toHydrate = isBackgroundPrefetch
+        ? selectMatchesNeedingHydration(displayedProfile.matches, skipIds).slice(0, 5)
+        : visibleToHydrate;
+      if (toHydrate.length === 0) return;
+
+      const rawIds = toHydrate.map((m) => String(m.rawMatchId)).filter(Boolean);
+      if (rawIds.length === 0) return;
+
+      const profileIdSnapshot = displayedProfile.identifier;
+      const byRawId = new Map<string, MatchRecord>();
+      toHydrate.forEach((m) => {
+        if (m.rawMatchId !== undefined && m.rawMatchId !== null) {
+          byRawId.set(String(m.rawMatchId), m);
+          inFlightMatchIdsRef.current.add(m.id);
+        }
+      });
+
+      if (!isBackgroundPrefetch) {
+        setLoadingMatchIds((prev) => {
+          const next = { ...prev };
+          toHydrate.forEach((m) => {
+            next[m.id] = true;
+          });
+          return next;
+        });
+      }
+
+      void fetchDeadlockMatchesBatch(rawIds, profileIdSnapshot)
+        .then((batchMap) => {
+          if (
+            activeProfileIdRef.current !== profileIdSnapshot ||
+            !batchMap ||
+            Object.keys(batchMap).length === 0
+          ) {
+            return;
+          }
+          setEnrichedMatchesById((prev) => {
+            const next = { ...prev };
+            for (const [rawId, details] of Object.entries(batchMap)) {
+              const baseMatch = byRawId.get(rawId);
+              if (!baseMatch || !details || details.participants.length < 2) continue;
+              next[baseMatch.id] = {
+                ...baseMatch,
+                durationSeconds: details.durationSeconds ?? baseMatch.durationSeconds,
+                teamAKills: details.teamAKills,
+                teamBKills: details.teamBKills,
+                damagePerMin: details.damagePerMin ?? baseMatch.damagePerMin,
+                participants: details.participants,
+                detailsLoaded: true,
+              };
+            }
+            return next;
+          });
+        })
+        .finally(() => {
+          toHydrate.forEach((m) => inFlightMatchIdsRef.current.delete(m.id));
+          if (!isBackgroundPrefetch) {
+            setLoadingMatchIds((prev) => {
+              const next = { ...prev };
+              toHydrate.forEach((m) => {
+                delete next[m.id];
+              });
+              return next;
+            });
+          }
+        });
+    },
+    [
+      game.id,
+      displayedProfile?.identifier,
+      displayedProfile?.region,
+      displayedProfile?.puuid,
+      displayedProfile?.matches,
+      activeProvider.id,
+      combinedProfileMatches.length,
+      enrichedMatchesById,
+    ]
+  );
+
+  const handleExpandMatch = async (match: MatchRecord) => {
+    if (
+      !displayedProfile?.identifier ||
+      enrichedMatchesById[match.id] ||
+      inFlightMatchIdsRef.current.has(match.id)
+    ) {
+      return;
+    }
+
+    if (game.id === 'lol') {
+      if (match.detailsLoaded && match.participants.length >= 2) return;
+      const profileIdSnapshot = displayedProfile.identifier;
+      inFlightMatchIdsRef.current.add(match.id);
+      setExpandingMatchId(match.id);
+      try {
+        const pageRes = await fetchLolPlayerMatchesPage(displayedProfile.identifier, {
+          region: displayedProfile.region,
+          provider: activeProvider.id,
+          puuid: displayedProfile.puuid,
+          limit: Math.max(30, combinedProfileMatches.length),
+          forceRefresh: true,
+        });
+        if (activeProfileIdRef.current !== profileIdSnapshot) return;
+        const hydrated = pageRes?.matches.find((m) => m.id === match.id);
+        if (hydrated && hydrated.participants.length >= 2) {
+          setEnrichedMatchesById((prev) => ({
+            ...prev,
+            [match.id]: { ...hydrated, detailsLoaded: true },
+          }));
+        }
+      } finally {
+        inFlightMatchIdsRef.current.delete(match.id);
+        setExpandingMatchId((prev) => (prev === match.id ? null : prev));
+      }
+      return;
+    }
+
+    if (game.id !== 'deadlock' || !match.rawMatchId || match.detailsLoaded) {
+      return;
+    }
+    const targetIdentifier = displayedProfile.identifier;
+    inFlightMatchIdsRef.current.add(match.id);
     setExpandingMatchId(match.id);
     try {
       const details = await fetchDeadlockMatchDetails(match.rawMatchId, targetIdentifier);
@@ -271,6 +545,7 @@ export function PlayerProfileView({
         }));
       }
     } finally {
+      inFlightMatchIdsRef.current.delete(match.id);
       setExpandingMatchId((prev) => (prev === match.id ? null : prev));
     }
   };
@@ -301,12 +576,17 @@ export function PlayerProfileView({
         name: safeNameHint,
         avatar: hit.avatarUrl,
         region: targetRegion,
+        provider: activeProvider.id,
         forceRefresh,
       });
-      // Ignore stale responses if the user started a newer search or changed game
+      // Ignore stale responses if the user started a newer search or changed game/provider
       if (seq !== requestSeqRef.current) return;
       if (data) {
-        setInspectedProfile(data);
+        setInspectedProfile({
+          ...data,
+          providerId: data.providerId || activeProvider.id,
+          syncedAt: data.syncedAt || new Date().toISOString(),
+        });
         if (!forceRefresh) {
           leftPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
           rightPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
@@ -325,6 +605,23 @@ export function PlayerProfileView({
       }
     }
   };
+
+  // Automatically re-fetch the currently inspected player whenever the user switches the chosen API provider!
+  useEffect(() => {
+    if (!inspectedProfile || inspectedProfile.gameId !== game.id) return;
+    if (isProfileSyncedWithProvider(inspectedProfile, game.id, activeProvider.id)) return;
+    void handleLoadPlayer(
+      {
+        id: inspectedProfile.identifier,
+        displayName: inspectedProfile.displayName,
+        subtitle: activeProvider.name,
+        region: inspectedProfile.region,
+        avatarUrl: inspectedProfile.avatarUrl,
+      },
+      true
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProvider.id, game.id]);
 
   const handleRefreshDisplayedPlayer = () => {
     if (inspectedProfile) {
@@ -978,6 +1275,25 @@ export function PlayerProfileView({
                       {displayedProfile.datacenter ? ` (${displayedProfile.datacenter})` : ''}
                     </span>
                   </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pt-0.5">
+                    <Database className="h-3 w-3 shrink-0" style={{ color: 'var(--game-accent)' }} />
+                    <span>Fonte ativa:</span>
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
+                      {displayedProfile.sourceLabel}
+                    </span>
+                    {displayedProfile.syncedAt && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-tabular">
+                          {new Date(displayedProfile.syncedAt).toLocaleTimeString('pt-BR', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })}
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1303,10 +1619,15 @@ export function PlayerProfileView({
                     <div className="surface-alt rounded-lg border px-3 py-2">
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">Dano / Min</p>
                       <p className="font-mono-tabular text-sm font-bold text-slate-900 dark:text-white mt-0.5">
-                        {Math.round(
-                          displayedProfile.performanceSeries.reduce((s, p) => s + p.damagePerMin, 0) /
-                            displayedProfile.performanceSeries.length
-                        ).toLocaleString('pt-BR')}
+                        {(() => {
+                          const withDmg = displayedProfile.performanceSeries.filter(
+                            (p) => p.damagePerMin > 0
+                          );
+                          if (withDmg.length === 0) return '—';
+                          return Math.round(
+                            withDmg.reduce((s, p) => s + p.damagePerMin, 0) / withDmg.length
+                          ).toLocaleString('pt-BR');
+                        })()}
                       </p>
                     </div>
                     <div className="surface-alt rounded-lg border px-3 py-2">
@@ -1850,6 +2171,11 @@ export function PlayerProfileView({
                     onInspectPlayer={handleInspectParticipantPlayer}
                     onExpandMatch={handleExpandMatch}
                     expandingMatchId={expandingMatchId}
+                    onVisibleMatchesChange={handleVisibleMatchesChange}
+                    loadingMatchIds={loadingMatchIds}
+                    hasMoreMatches={game.id === 'lol' && Boolean(nextMatchCursor)}
+                    loadingMoreMatches={loadingMoreMatches}
+                    onLoadMoreMatches={handleLoadMoreMatches}
                   />
                 )}
               </section>

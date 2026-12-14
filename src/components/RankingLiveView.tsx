@@ -393,46 +393,76 @@ export function RankingLiveView({
                 style={{ color: 'var(--game-accent)' }}
               />
               <div className="space-y-0.5 text-slate-700 dark:text-slate-300 leading-relaxed">
-                {activeMatches.some((m) => m.isSimulated) ? (
-                  <>
-                    <p>
-                      <strong className="text-slate-900 dark:text-white">Origem dos dados:</strong>{' '}
-                      A API oficial de Spectator em tempo real da Riot (
-                      <code className="font-mono-tabular text-[11px]">spectator-v5</code>) exige
-                      chave privada de servidor. Por ser 100% aberto e sem chaves privadas, o Atlas
-                      exibe aqui composições de referência do meta Desafiante/Grão-Mestre do Patch{' '}
-                      {liveCatalog?.patch || game.patch} e links diretos para assistir transmissões
-                      reais na <strong>Twitch</strong> e no <strong>LoL Esports</strong>.
-                    </p>
-                  </>
+                {isLol && activeMatches.length === 0 ? (
+                  <p>
+                    <strong className="text-slate-900 dark:text-white">
+                      Transparência de API:
+                    </strong>{' '}
+                    A API oficial de Spectator em tempo real da Riot (
+                    <code className="font-mono-tabular text-[11px]">spectator-v5</code>) exige
+                    chave privada de servidor. Por exibir apenas dados reais e sem partidas
+                    simuladas, o Atlas disponibiliza acesso direto às transmissões reais na{' '}
+                    <strong>Twitch</strong> e no <strong>LoL Esports</strong>.
+                  </p>
                 ) : (
-                  <>
-                    <p>
-                      <strong className="text-slate-900 dark:text-white">
-                        Origem em tempo real:
-                      </strong>{' '}
-                      Dados puxados diretamente da API pública{' '}
-                      <a
-                        href="https://api.deadlock-api.com/v1/matches/active"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="underline font-mono-tabular text-[11px]"
-                        style={{ color: 'var(--game-accent)' }}
-                      >
-                        api.deadlock-api.com/v1/matches/active
-                      </a>
-                      . Copie o <strong>Match ID</strong> de qualquer partida abaixo para assistir
-                      dentro do cliente do jogo (aba <em>Watch</em>) ou abra as lives na Twitch.
-                    </p>
-                  </>
+                  <p>
+                    <strong className="text-slate-900 dark:text-white">
+                      Origem em tempo real:
+                    </strong>{' '}
+                    Dados puxados diretamente da API pública{' '}
+                    <a
+                      href="https://api.deadlock-api.com/v1/matches/active"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline font-mono-tabular text-[11px]"
+                      style={{ color: 'var(--game-accent)' }}
+                    >
+                      api.deadlock-api.com/v1/matches/active
+                    </a>
+                    . Copie o <strong>Match ID</strong> de qualquer partida abaixo para assistir
+                    dentro do cliente do jogo (aba <em>Watch</em>) ou abra as lives na Twitch.
+                  </p>
                 )}
               </div>
             </div>
           </div>
 
           {activeMatches.length === 0 ? (
-            <div className="surface-card rounded-xl border p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              Nenhuma partida ao vivo listada no momento.
+            <div className="surface-card rounded-xl border p-8 text-center space-y-3">
+              <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                {isLol
+                  ? 'Nenhuma partida ao vivo pública disponível sem chave privada da Riot'
+                  : 'Nenhuma partida ao vivo listada no momento.'}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xl mx-auto">
+                {isLol
+                  ? 'Para acompanhar jogos reais de Desafiante, Grão-Mestre e torneios oficiais em tempo real, abra diretamente os canais oficiais abaixo.'
+                  : 'Tente sincronizar novamente em alguns segundos para consultar a fila ativa.'}
+              </p>
+              {isLol && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <a
+                    href="https://www.twitch.tv/directory/category/league-of-legends"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#9146FF] text-white hover:bg-[#772CE8] transition-colors"
+                  >
+                    <Tv className="h-3.5 w-3.5" />
+                    <span>Assistir LoL ao vivo na Twitch</span>
+                    <ExternalLink className="h-3 w-3 opacity-85" />
+                  </a>
+                  <a
+                    href="https://lolesports.com/live"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold surface-alt border text-slate-800 dark:text-slate-100 hover:border-[var(--game-accent)] transition-colors"
+                  >
+                    <Radio className="h-3.5 w-3.5 text-rose-500" />
+                    <span>Abrir LoL Esports Ao Vivo</span>
+                    <ExternalLink className="h-3 w-3 opacity-70" />
+                  </a>
+                </div>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

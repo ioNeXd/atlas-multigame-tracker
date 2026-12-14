@@ -143,7 +143,16 @@ export function HeroDetailView({
 
     fetchLiveHeroDetail(game.id, heroKeyParam)
       .then((res) => {
-        if (!cancelled) setDetail(res);
+        if (!cancelled) {
+          setDetail(res);
+          const cats: Array<'winrate' | 'popular' | 'pro'> = ['winrate', 'popular', 'pro'];
+          const firstNonEmpty = cats.find((cat) =>
+            (res?.builds ?? []).some((b) => b.category === cat)
+          );
+          if (firstNonEmpty) {
+            setActiveBuildCat(firstNonEmpty);
+          }
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -705,7 +714,10 @@ export function HeroDetailView({
                       [
                         { id: 'winrate', label: 'Maior Winrate' },
                         { id: 'popular', label: 'Mais Populares' },
-                        { id: 'pro', label: 'Pro Players' },
+                        {
+                          id: 'pro',
+                          label: game.id === 'deadlock' ? 'Mais Favoritadas' : 'Pro Players',
+                        },
                       ] as const
                     ).map((cat) => {
                       const count = detail.builds.filter((b) => b.category === cat.id).length;
@@ -730,7 +742,7 @@ export function HeroDetailView({
                     })}
                   </div>
 
-                  {/* Pro Player / Build Search */}
+                  {/* Build / Author Search */}
                   <div className="relative w-full sm:w-56">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
                     <input
@@ -740,12 +752,8 @@ export function HeroDetailView({
                         setBuildSearch(e.target.value);
                         setBuildPage(1);
                       }}
-                      placeholder={
-                        activeBuildCat === 'pro'
-                          ? 'Buscar pro player ou time...'
-                          : 'Filtrar builds...'
-                      }
-                      aria-label="Filtrar builds ou pro players"
+                      placeholder="Filtrar por build ou autor..."
+                      aria-label="Filtrar builds ou autores"
                       className="surface-alt w-full h-9 pl-8 pr-2.5 rounded-lg border text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
                     />
                   </div>
@@ -760,7 +768,12 @@ export function HeroDetailView({
                   {paginatedBuilds.map((b, idx) => {
                     const bKey = b.id ?? `${b.category}-${idx}`;
                     const isSelected = activeBuild === b;
-                    const previewItems = b.stages.flatMap((s) => s.items).slice(0, 4);
+                    const coreStage = b.stages.find((s) => /núcleo|core/i.test(s.stageName));
+                    const previewItems = (
+                      coreStage && coreStage.items.length > 0
+                        ? coreStage.items
+                        : b.stages.flatMap((s) => s.items)
+                    ).slice(0, 4);
                     return (
                       <button
                         key={bKey}
@@ -1191,7 +1204,9 @@ export function HeroDetailView({
               </div>
             ) : (
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Nenhuma build encontrada com esse filtro.
+                {detail?.builds && detail.builds.length > 0
+                  ? 'Nenhuma build encontrada com esse filtro.'
+                  : 'Nenhuma build ranqueada retornada pela API para este personagem no momento.'}
               </p>
             )}
           </section>
@@ -1655,14 +1670,20 @@ export function HeroDetailView({
                 <section className="surface-card rounded-xl border p-5 space-y-4">
                   <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                     <Swords className="h-4 w-4" style={{ color: 'var(--game-accent)' }} />
-                    <span>Counters & Sinergias</span>
+                    <span>
+                      {(detail?.synergies?.length ?? 0) > 0
+                        ? 'Counters & Sinergias'
+                        : 'Matchups Difíceis (Counters)'}
+                    </span>
                   </h3>
 
                   {detail?.counters && detail.counters.length > 0 && (
                     <div className="space-y-2">
-                      <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
-                        Matchups Difíceis (Counters)
-                      </p>
+                      {(detail?.synergies?.length ?? 0) > 0 && (
+                        <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                          Matchups Difíceis (Counters)
+                        </p>
+                      )}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         {detail.counters.map((c) => (
                           <button
@@ -1685,6 +1706,12 @@ export function HeroDetailView({
                               </p>
                               <p className="text-[11px] font-mono-tabular text-rose-600 dark:text-rose-400">
                                 {c.winRate.toFixed(1)}% WR
+                                {c.matches > 0 && (
+                                  <span className="text-slate-500 dark:text-slate-400 font-normal">
+                                    {' '}
+                                    · {c.matches.toLocaleString('pt-BR')}j
+                                  </span>
+                                )}
                               </p>
                             </div>
                           </button>
@@ -1720,6 +1747,12 @@ export function HeroDetailView({
                               </p>
                               <p className="text-[11px] font-mono-tabular text-emerald-600 dark:text-emerald-400">
                                 {s.winRate.toFixed(1)}% WR
+                                {s.matches > 0 && (
+                                  <span className="text-slate-500 dark:text-slate-400 font-normal">
+                                    {' '}
+                                    · {s.matches.toLocaleString('pt-BR')}j
+                                  </span>
+                                )}
                               </p>
                             </div>
                           </button>

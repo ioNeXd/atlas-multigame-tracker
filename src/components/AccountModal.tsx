@@ -136,15 +136,32 @@ export function AccountModal({
     }
   }, [profiles.length]);
 
-  // Reset feedback & default to first unlinked game when opening modal
+  const prevOpenRef = useRef(false);
+  const prevProfileIdRef = useRef<string | undefined>(activeProfile?.id);
+
+  // Reset feedback & default to first unlinked game only when opening modal or switching between existing profiles
+  // (NOT when linking the very first account auto-creates the initial Main profile from undefined -> id!)
   useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    const prevProfileId = prevProfileIdRef.current;
+    prevOpenRef.current = open;
+    prevProfileIdRef.current = activeProfile?.id;
+
     if (!open) return;
-    setFeedback(null);
-    setHasUnsyncedChanges(false);
-    const firstUnlinked = games.find((g) => !linkedGameCounts[g.id])?.id ?? games[0]?.id ?? 'lol';
-    setGameId(firstUnlinked);
-    setRegion(defaultRegionForGame(firstUnlinked));
-    setRiotTag('BR1');
+    const justOpened = !wasOpen;
+    const switchedExistingProfile =
+      Boolean(prevProfileId) && Boolean(activeProfile?.id) && prevProfileId !== activeProfile?.id;
+
+    if (justOpened || switchedExistingProfile) {
+      setFeedback(null);
+      if (justOpened) {
+        setHasUnsyncedChanges(false);
+      }
+      const firstUnlinked = games.find((g) => !linkedGameCounts[g.id])?.id ?? games[0]?.id ?? 'lol';
+      setGameId(firstUnlinked);
+      setRegion(defaultRegionForGame(firstUnlinked));
+      setRiotTag('BR1');
+    }
   }, [open, games, activeProfile?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleCloseWithSync = useCallback(() => {

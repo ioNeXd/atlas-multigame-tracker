@@ -89,10 +89,10 @@ export const ptBRStrings: TranslationDictionary = {
   'game.syncNow': 'Sincronizar',
   'game.apisLabel': 'APIs',
 
-  // Unified SVG Tactical Board & HUD
-  'map.title': 'Quadro Tático Interativo em SVG',
-  'map.subtitle': 'Mapa vetorial sem borrão · Desenhe, arraste personagens, teste alcances reais e controle timers em um único HUD.',
-  'map.vectorBadge': 'SVG Vetorial Nítido',
+  // Unified HD Satellite Tactical Board & HUD
+  'map.title': 'Quadro Tático Interativo',
+  'map.subtitle': 'Mapa satélite oficial HD 2K com zoom nítido · Desenhe, arraste personagens e projete alcances reais.',
+  'map.vectorBadge': 'Satélite HD 2K',
   'map.tool.select': 'Mover / Mirar',
   'map.tool.pan': 'Arrastar Mapa',
   'map.tool.pen': 'Desenhar',

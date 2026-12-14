@@ -41,9 +41,11 @@ import {
   calculateKda,
   comparePrincipalWithFriends,
   computeCrossGameComparison,
+  computeRealWinrateTrend,
   estimateRankPercentile,
   filterMatchesByDaysWindow,
   formatDuration,
+  getDefaultProviderIdForGame,
 } from '../lib/analytics';
 import type {
   CatalogItem,
@@ -65,6 +67,9 @@ interface CentralDashboardProps {
   onSelectProfile: (profileId: string) => void;
   liveCatalogs?: Record<string, LiveGameCatalog>;
   livePlayerProfiles?: Record<string, PlayerProfileData>;
+  syncingAccountIds?: Record<string, boolean>;
+  preferredApis?: Record<string, string>;
+  onRefreshAccounts?: () => Promise<void>;
   themeMode: 'dark' | 'light';
   onSelectGame: (gameId: string) => void;
   onOpenAccountModal: () => void;
@@ -249,11 +254,15 @@ export function CentralDashboard({
   onSelectProfile,
   liveCatalogs,
   livePlayerProfiles,
+  syncingAccountIds,
+  preferredApis,
+  onRefreshAccounts,
   themeMode,
   onSelectGame,
   onOpenAccountModal,
 }: CentralDashboardProps) {
   const { t } = useI18n();
+  const [refreshingDashboard, setRefreshingDashboard] = useState(false);
   const [range, setRange] = useState<'7d' | '30d'>('30d');
   const [compareChartType, setCompareChartType] = useState<'radar' | 'bar'>('radar');
   const [matchGameFilter, setMatchGameFilter] = useState<string>('all');
@@ -341,9 +350,24 @@ export function CentralDashboard({
   }, [games, accounts, matchesByGame]);
 
   const friendsComparison = useMemo(
-    () => comparePrincipalWithFriends(profiles, games),
-    [profiles, games]
+    () => comparePrincipalWithFriends(profiles, games, livePlayerProfiles),
+    [profiles, games, livePlayerProfiles]
   );
+
+  const anyAccountSyncing = useMemo(
+    () => accounts.some((a) => Boolean(syncingAccountIds?.[a.id])) || refreshingDashboard,
+    [accounts, syncingAccountIds, refreshingDashboard]
+  );
+
+  const handleRefreshDashboardApi = async () => {
+    if (!onRefreshAccounts || refreshingDashboard) return;
+    setRefreshingDashboard(true);
+    try {
+      await onRefreshAccounts();
+    } finally {
+      setRefreshingDashboard(false);
+    }
+  };
 
   const activeFriendComparison = useMemo(() => {
     if (friendsComparison.friends.length === 0) return null;
@@ -396,23 +420,16 @@ export function CentralDashboard({
     });
   }, [crossGame.perGame]);
 
-  const performanceTrend = useMemo(() => {
-    const labels =
-      range === '7d'
-        ? ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom']
-        : ['Sem 1', 'Sem 2', 'Sem 3', 'Sem 4', 'Atual'];
-    const offsets =
-      range === '7d' ? [-2.4, -1.1, 0.3, -0.6, 1.4, 2.0, 0.8] : [-2.8, -1.2, 0.4, 1.5, 0.9];
-
-    return labels.map((label, idx) => {
-      const row: Record<string, string | number> = { periodo: label };
-      crossGame.perGame.forEach((g, gIdx) => {
-        const wave = offsets[idx] + (gIdx % 2 === 0 ? 0.5 : -0.6) * (idx % 2 === 0 ? 1 : -1);
-        row[g.gameId] = Number(Math.max(38, Math.min(72, g.winRate + wave)).toFixed(1));
-      });
-      return row;
-    });
-  }, [range, crossGame.perGame]);
+  // STRICT REAL-API WINRATE TREND: aggregated solely from actual fetched API match timestamps & results (zero synthetic waves!)
+  const performanceTrend = useMemo(
+    () =>
+      computeRealWinrateTrend(
+        matchesByGame,
+        crossGame.perGame.map((g) => g.gameId),
+        range
+      ),
+    [matchesByGame, crossGame.perGame, range]
+  );
 
   const hoursPieData = useMemo(
     () =>
@@ -598,18 +615,32 @@ export function CentralDashboard({
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={onOpenAccountModal}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
-              style={{
-                backgroundColor: 'var(--game-accent)',
-                color: 'var(--game-accent-fg)',
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>Perfis &amp; Contas</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {onRefreshAccounts && (
+                <button
+                  type="button"
+                  onClick={handleRefreshDashboardApi}
+                  disabled={anyAccountSyncing}
+                  title="Sincronizar todas as contas vinculadas com a API escolhida"
+                  className="surface-alt inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border text-xs font-semibold text-slate-800 dark:text-slate-100 hover:border-[var(--game-accent)] transition-colors whitespace-nowrap disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${anyAccountSyncing ? 'animate-spin' : ''}`} />
+                  <span>{anyAccountSyncing ? 'Sincronizando...' : 'Sincronizar API'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenAccountModal}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold transition-opacity hover:opacity-90 whitespace-nowrap shrink-0"
+                style={{
+                  backgroundColor: 'var(--game-accent)',
+                  color: 'var(--game-accent-fg)',
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Perfis &amp; Contas</span>
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -655,11 +686,11 @@ export function CentralDashboard({
         <div className="surface-card rounded-xl border p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span className="inline-flex items-center gap-1.5 font-medium">
-              <span>Tempo Jogado (30d)</span>
+              <span>Tempo Jogado (API)</span>
               <MetricInfoTooltip
-                title="Tempo Jogado (30 dias)"
-                description="Soma o tempo ativo em partidas oficiais nos últimos 30 dias entre todas as contas do perfil selecionado, junto da duração média de cada partida."
-                formula="Σ Horas(30d) por conta · Duração média = Σ(Duração das partidas) ÷ Nº partidas"
+                title="Tempo Jogado (Escopo da API)"
+                description="Soma o tempo ativo em partidas oficiais retornadas pela API escolhida em cada jogo para as contas do perfil selecionado, junto da duração média de cada partida."
+                formula="Σ Horas por conta (API ativa) · Duração média = Σ(Duração das partidas) ÷ Nº partidas"
               />
             </span>
             <Clock className="h-4 w-4 text-sky-500 shrink-0" />
@@ -1474,79 +1505,109 @@ export function CentralDashboard({
           </div>
 
           <div className="h-56 w-full flex-1">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart
-                data={performanceTrend}
-                margin={{ top: 8, right: 12, left: -16, bottom: 0 }}
-              >
-                <defs>
-                  {crossGame.perGame.map((g) => (
-                    <linearGradient
-                      key={g.gameId}
-                      id={`wr-grad-${g.gameId}`}
-                      x1="0"
-                      y1="0"
-                      x2="0"
-                      y2="1"
-                    >
-                      <stop offset="5%" stopColor={g.accentColor} stopOpacity={0.28} />
-                      <stop offset="95%" stopColor={g.accentColor} stopOpacity={0.0} />
-                    </linearGradient>
-                  ))}
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
-                <XAxis
-                  dataKey="periodo"
-                  tick={{ fill: axisColor, fontSize: 12 }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <YAxis
-                  domain={[40, 70]}
-                  tick={{ fill: axisColor, fontSize: 11 }}
-                  axisLine={false}
-                  tickLine={false}
-                  unit="%"
-                />
-                <Tooltip
-                  contentStyle={tooltipStyle}
-                  formatter={(value, name) => [`${value}%`, String(name)]}
-                />
-                {crossGame.perGame.map((g) => (
-                  <Area
-                    key={g.gameId}
-                    type="monotone"
-                    dataKey={g.gameId}
-                    name={g.gameName}
-                    stroke={g.accentColor}
-                    strokeWidth={2}
-                    fill={`url(#wr-grad-${g.gameId})`}
+            {performanceTrend.hasData ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart
+                  data={performanceTrend.rows}
+                  margin={{ top: 8, right: 12, left: -16, bottom: 0 }}
+                >
+                  <defs>
+                    {crossGame.perGame.map((g) => (
+                      <linearGradient
+                        key={g.gameId}
+                        id={`wr-grad-${g.gameId}`}
+                        x1="0"
+                        y1="0"
+                        x2="0"
+                        y2="1"
+                      >
+                        <stop offset="5%" stopColor={g.accentColor} stopOpacity={0.28} />
+                        <stop offset="95%" stopColor={g.accentColor} stopOpacity={0.0} />
+                      </linearGradient>
+                    ))}
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
+                  <XAxis
+                    dataKey="periodo"
+                    tick={{ fill: axisColor, fontSize: 12 }}
+                    axisLine={false}
+                    tickLine={false}
                   />
-                ))}
-              </AreaChart>
-            </ResponsiveContainer>
+                  <YAxis
+                    domain={[0, 100]}
+                    tick={{ fill: axisColor, fontSize: 11 }}
+                    axisLine={false}
+                    tickLine={false}
+                    unit="%"
+                  />
+                  <Tooltip
+                    contentStyle={tooltipStyle}
+                    formatter={(value, name) => [
+                      value === null || value === undefined ? 'Sem partidas' : `${value}%`,
+                      String(name),
+                    ]}
+                  />
+                  {crossGame.perGame.map((g) => (
+                    <Area
+                      key={g.gameId}
+                      type="monotone"
+                      dataKey={g.gameId}
+                      name={g.gameName}
+                      stroke={g.accentColor}
+                      strokeWidth={2}
+                      connectNulls
+                      fill={`url(#wr-grad-${g.gameId})`}
+                    />
+                  ))}
+                </AreaChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full w-full rounded-lg border border-dashed border-[var(--theme-border)] flex flex-col items-center justify-center text-center px-4 gap-1.5">
+                <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  {anyAccountSyncing
+                    ? 'Sincronizando partidas reais das APIs...'
+                    : `Nenhuma partida real encontrada nos últimos ${range === '7d' ? '7 dias' : '30 dias'}`}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-sm">
+                  Este gráfico usa somente partidas reais retornadas pela API escolhida (sem curvas simuladas).
+                </p>
+              </div>
+            )}
           </div>
 
           <div className="pt-3 border-t border-[var(--theme-border)] flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
             <div className="flex flex-wrap items-center gap-4">
-              {crossGame.perGame.map((g) => (
-                <span
-                  key={g.gameId}
-                  className="inline-flex items-center gap-1.5 font-mono-tabular"
-                >
+              {crossGame.perGame.map((g) => {
+                const gameAdapter = gameById.get(g.gameId);
+                const activeApiId =
+                  preferredApis?.[g.gameId] || getDefaultProviderIdForGame(g.gameId);
+                const apiShort =
+                  gameAdapter?.apiProviders.find((p) => p.id === activeApiId)?.shortName ??
+                  activeApiId;
+                return (
                   <span
-                    className="h-2.5 w-2.5 rounded-xs shrink-0"
-                    style={{ backgroundColor: g.accentColor }}
-                    aria-hidden="true"
-                  />
-                  <span className="text-slate-700 dark:text-slate-200 font-medium">
-                    {g.shortName}:
+                    key={g.gameId}
+                    className="inline-flex items-center gap-1.5 font-mono-tabular"
+                  >
+                    <span
+                      className="h-2.5 w-2.5 rounded-xs shrink-0"
+                      style={{ backgroundColor: g.accentColor }}
+                      aria-hidden="true"
+                    />
+                    <span className="text-slate-700 dark:text-slate-200 font-medium">
+                      {g.shortName}:
+                    </span>
+                    <span>{g.winRate.toFixed(1)}%</span>
+                    <span className="text-[10px] opacity-75">({apiShort})</span>
                   </span>
-                  <span>{g.winRate.toFixed(1)}%</span>
-                </span>
-              ))}
+                );
+              })}
             </div>
-            <span>Baseado no histórico consolidado das APIs</span>
+            <span>
+              {performanceTrend.totalSampledMatches > 0
+                ? `${performanceTrend.totalSampledMatches} partidas reais na janela`
+                : '100% dados reais das APIs'}
+            </span>
           </div>
         </div>
       </section>

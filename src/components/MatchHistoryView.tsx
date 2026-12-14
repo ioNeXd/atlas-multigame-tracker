@@ -62,6 +62,11 @@ interface MatchHistoryViewProps {
   onInspectPlayer?: (participant: MatchParticipant) => void;
   onExpandMatch?: (match: MatchRecord) => Promise<void> | void;
   expandingMatchId?: string | null;
+  onVisibleMatchesChange?: (visibleMatches: MatchRecord[]) => void;
+  loadingMatchIds?: Record<string, boolean>;
+  hasMoreMatches?: boolean;
+  loadingMoreMatches?: boolean;
+  onLoadMoreMatches?: () => void;
 }
 
 const MATCHES_PER_PAGE = 5;
@@ -100,6 +105,11 @@ export function MatchHistoryView({
   onInspectPlayer,
   onExpandMatch,
   expandingMatchId,
+  onVisibleMatchesChange,
+  loadingMatchIds,
+  hasMoreMatches = false,
+  loadingMoreMatches = false,
+  onLoadMoreMatches,
 }: MatchHistoryViewProps) {
   const catalogItemMap = useMemo(() => buildCatalogItemMap(catalogItems), [catalogItems]);
 
@@ -109,14 +119,14 @@ export function MatchHistoryView({
     }
     const merged: MatchRecord[] = [];
     const seen = new Set<string>();
-    for (const m of [...(liveMatches ?? []), ...game.matches]) {
+    for (const m of liveMatches ?? []) {
       if (!seen.has(m.id)) {
         seen.add(m.id);
         merged.push(m);
       }
     }
     return merged;
-  }, [overrideMatches, liveMatches, game.matches]);
+  }, [overrideMatches, liveMatches]);
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [resultFilter, setResultFilter] = useState<'all' | 'win' | 'loss'>('all');
@@ -183,6 +193,13 @@ export function MatchHistoryView({
     [filteredMatches, currentPage]
   );
 
+  // Notify parent whenever the visible page changes so Page 2+ matches auto-hydrate items & opponents
+  useEffect(() => {
+    if (onVisibleMatchesChange && pagination.items.length > 0) {
+      onVisibleMatchesChange(pagination.items);
+    }
+  }, [onVisibleMatchesChange, pagination.items]);
+
   const handleToggleExpand = (match: MatchRecord) => {
     const willOpen = expandedId !== match.id;
     setExpandedId(willOpen ? match.id : null);
@@ -234,16 +251,16 @@ export function MatchHistoryView({
         <table className="w-full text-left text-xs">
           <thead className="surface-alt text-slate-500 dark:text-slate-400 border-b border-[var(--theme-border)]">
             <tr>
-              <th className="px-3 py-2.5 font-medium">Herói / Jogador</th>
-              <th className="px-2.5 py-2.5 font-medium text-right">KDA</th>
-              <th className="px-2.5 py-2.5 font-medium text-right">Dano</th>
-              <th className="px-2.5 py-2.5 font-medium text-right hidden md:table-cell">
+              <th className="px-2.5 py-2 font-medium">Herói / Jogador</th>
+              <th className="px-2 py-2 font-medium text-right">KDA</th>
+              <th className="px-2 py-2 font-medium text-right">Dano</th>
+              <th className="px-2 py-2 font-medium text-right hidden xl:table-cell">
                 Recebido / Cura
               </th>
-              <th className="px-2.5 py-2.5 font-medium text-right hidden sm:table-cell">
+              <th className="px-2 py-2 font-medium text-right hidden sm:table-cell">
                 {game.resourceUnit}
               </th>
-              <th className="px-3 py-2.5 font-medium">
+              <th className="px-2.5 py-2 font-medium whitespace-nowrap">
                 Itens ({game.itemSlotCount} slots)
               </th>
             </tr>
@@ -261,8 +278,8 @@ export function MatchHistoryView({
                       : 'hover:bg-slate-500/5 transition-colors'
                   }
                 >
-                  <td className="px-3 py-2.5">
-                    <div className="flex items-center gap-2.5 text-left min-w-0">
+                  <td className="px-2.5 py-2">
+                    <div className="flex items-center gap-2 text-left min-w-0">
                       <button
                         type="button"
                         onClick={() => onInspectHeroByName?.(p.character)}
@@ -279,7 +296,7 @@ export function MatchHistoryView({
                         />
                       </button>
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                        <div className="flex items-center gap-1 min-w-0 flex-wrap">
                           <button
                             type="button"
                             onClick={() => onInspectHeroByName?.(p.character)}
@@ -296,13 +313,13 @@ export function MatchHistoryView({
                               type="button"
                               onClick={() => onInspectPlayer(p)}
                               title={`Abrir perfil do jogador ${p.playerName}`}
-                              className="font-medium text-slate-600 dark:text-slate-300 hover:underline hover:text-[var(--game-accent)] transition-colors truncate"
+                              className="font-medium text-slate-600 dark:text-slate-300 hover:underline hover:text-[var(--game-accent)] transition-colors truncate max-w-[155px]"
                             >
                               {p.playerName}
                               {p.isCurrentUser ? ' (Você)' : ''}
                             </button>
                           ) : (
-                            <span className="font-normal text-slate-500 dark:text-slate-400 truncate">
+                            <span className="font-normal text-slate-500 dark:text-slate-400 truncate max-w-[155px]">
                               {p.playerName}
                               {p.isCurrentUser ? ' (Você)' : ''}
                             </span>
@@ -314,7 +331,7 @@ export function MatchHistoryView({
                       </div>
                     </div>
                   </td>
-                  <td className="px-2.5 py-2.5 text-right font-mono-tabular whitespace-nowrap">
+                  <td className="px-2 py-2 text-right font-mono-tabular whitespace-nowrap">
                     <p className="font-semibold text-slate-900 dark:text-slate-100">
                       {p.kills}/{p.deaths}/{p.assists}
                     </p>
@@ -322,11 +339,11 @@ export function MatchHistoryView({
                       {kda.toFixed(2)}
                     </p>
                   </td>
-                  <td className="px-2.5 py-2.5 text-right">
+                  <td className="px-2 py-2 text-right">
                     <p className="font-mono-tabular font-medium text-slate-900 dark:text-slate-100">
                       {p.damageToHeroes.toLocaleString('pt-BR')}
                     </p>
-                    <div className="mt-1 h-1.5 w-20 ml-auto rounded-full bg-slate-500/20 overflow-hidden">
+                    <div className="mt-1 h-1.5 w-16 ml-auto rounded-full bg-slate-500/20 overflow-hidden">
                       <div
                         className="h-full rounded-full"
                         style={{
@@ -338,7 +355,7 @@ export function MatchHistoryView({
                       />
                     </div>
                   </td>
-                  <td className="px-2.5 py-2.5 text-right font-mono-tabular hidden md:table-cell whitespace-nowrap">
+                  <td className="px-2 py-2 text-right font-mono-tabular hidden xl:table-cell whitespace-nowrap">
                     <p className="text-slate-800 dark:text-slate-200">
                       {p.damageTaken.toLocaleString('pt-BR')}
                     </p>
@@ -346,10 +363,10 @@ export function MatchHistoryView({
                       +{p.healingDone.toLocaleString('pt-BR')} cura
                     </p>
                   </td>
-                  <td className="px-2.5 py-2.5 text-right font-mono-tabular text-slate-800 dark:text-slate-200 hidden sm:table-cell whitespace-nowrap">
+                  <td className="px-2 py-2 text-right font-mono-tabular text-slate-800 dark:text-slate-200 hidden sm:table-cell whitespace-nowrap">
                     {p.resourceTotal.toLocaleString('pt-BR')}
                   </td>
-                  <td className="px-3 py-2.5">
+                  <td className="px-2.5 py-2 whitespace-nowrap">
                     <ItemBuildRow
                       gameId={game.id}
                       items={p.items}
@@ -698,13 +715,13 @@ export function MatchHistoryView({
               <div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">Winrate</p>
                 <p className="font-mono-tabular text-lg font-bold text-emerald-600 dark:text-emerald-400">
-                  {(primaryAccount.winRate + activeProvider.winrateOffset * 0.4).toFixed(1)}%
+                  {primaryAccount.winRate.toFixed(1)}%
                 </p>
               </div>
               <div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">KDA Médio</p>
                 <p className="font-mono-tabular text-lg font-bold text-slate-900 dark:text-slate-100">
-                  {(primaryAccount.avgKda * activeProvider.kdaMultiplier).toFixed(2)}
+                  {primaryAccount.avgKda.toFixed(2)}
                 </p>
               </div>
               <div>
@@ -885,15 +902,25 @@ export function MatchHistoryView({
                   {/* Player's Official Finished Items directly in Match Row WITH Hover Tooltips */}
                   {playerParticipant && (
                     <div className="shrink-0">
-                      <ItemBuildRow
-                        gameId={game.id}
-                        items={playerParticipant.items}
-                        trinket={playerParticipant.trinket}
-                        ddragonVersion={ddragonVersion}
-                        size={game.itemSlotCount === 10 ? 'xs' : 'sm'}
-                        slotCount={game.itemSlotCount}
-                        catalogItemMap={catalogItemMap}
-                      />
+                      {loadingMatchIds?.[match.id] && !match.detailsLoaded && playerParticipant.items.length === 0 ? (
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--theme-border)] surface-alt text-[11px] text-slate-500 dark:text-slate-400">
+                          <Loader2
+                            className="h-3.5 w-3.5 animate-spin shrink-0"
+                            style={{ color: 'var(--game-accent)' }}
+                          />
+                          <span>Carregando itens e jogadores...</span>
+                        </div>
+                      ) : (
+                        <ItemBuildRow
+                          gameId={game.id}
+                          items={playerParticipant.items}
+                          trinket={playerParticipant.trinket}
+                          ddragonVersion={ddragonVersion}
+                          size={game.itemSlotCount === 10 ? 'xs' : 'sm'}
+                          slotCount={game.itemSlotCount}
+                          catalogItemMap={catalogItemMap}
+                        />
+                      )}
                     </div>
                   )}
 
@@ -916,7 +943,11 @@ export function MatchHistoryView({
                     </div>
                     <div>
                       <p className="font-mono-tabular text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {match.damagePerMin.toLocaleString('pt-BR')}
+                        {match.damagePerMin > 0
+                          ? match.damagePerMin.toLocaleString('pt-BR')
+                          : loadingMatchIds?.[match.id]
+                            ? '…'
+                            : '—'}
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400">Dano/min</p>
                     </div>
@@ -932,7 +963,8 @@ export function MatchHistoryView({
 
                 {isExpanded && (
                   <div className="px-5 pb-6 pt-5 border-t border-[var(--theme-border)] space-y-6">
-                    {expandingMatchId === match.id && (
+                    {(expandingMatchId === match.id ||
+                      (loadingMatchIds?.[match.id] && !match.detailsLoaded)) && (
                       <div className="surface-alt rounded-lg border px-4 py-3 flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300">
                         <Loader2
                           className="h-4 w-4 animate-spin shrink-0"
@@ -1192,8 +1224,10 @@ export function MatchHistoryView({
 
                     {/* Full Team Scoreboards with Real Hero Portraits & 6/10 Native Items */}
                     <div className="space-y-5">
-                      {renderTeamTable(match.teamAName, match.teamAKills, teamA, maxDamage)}
-                      {renderTeamTable(match.teamBName, match.teamBKills, teamB, maxDamage)}
+                      {teamA.length > 0 &&
+                        renderTeamTable(match.teamAName, match.teamAKills, teamA, maxDamage)}
+                      {teamB.length > 0 &&
+                        renderTeamTable(match.teamBName, match.teamBKills, teamB, maxDamage)}
                     </div>
                   </div>
                 )}
@@ -1201,8 +1235,8 @@ export function MatchHistoryView({
             );
           })}
 
-          {/* 5-per-page Match History Pagination Controls */}
-          {pagination.totalItems > MATCHES_PER_PAGE && (
+          {/* 5-per-page Match History Pagination Controls + Real-Time Cursor Load More */}
+          {(pagination.totalItems > MATCHES_PER_PAGE || hasMoreMatches) && (
             <nav
               aria-label="Paginação do histórico de partidas"
               className="surface-card rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
@@ -1220,41 +1254,68 @@ export function MatchHistoryView({
               </p>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={pagination.page <= 1}
-                  onClick={() => handlePageChange(pagination.page - 1)}
-                  className="surface-alt inline-flex items-center gap-1 h-8 px-2.5 rounded-md border text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                  <span>Anterior</span>
-                </button>
+                {pagination.totalPages > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={pagination.page <= 1}
+                      onClick={() => handlePageChange(pagination.page - 1)}
+                      className="surface-alt inline-flex items-center gap-1 h-8 px-2.5 rounded-md border text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                      <span>Anterior</span>
+                    </button>
 
-                {Array.from({ length: pagination.totalPages }, (_, i) => i + 1).map((pageNum) => (
+                    {Array.from({ length: pagination.totalPages }, (_, i) => i + 1).map(
+                      (pageNum) => (
+                        <button
+                          key={pageNum}
+                          type="button"
+                          aria-current={pageNum === pagination.page ? 'page' : undefined}
+                          onClick={() => handlePageChange(pageNum)}
+                          className={`h-8 min-w-8 px-2 rounded-md text-xs font-mono-tabular font-semibold transition-colors ${
+                            pageNum === pagination.page
+                              ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)]'
+                              : 'surface-alt border text-slate-600 dark:text-slate-300 hover:border-[var(--game-accent)]'
+                          }`}
+                        >
+                          {pageNum}
+                        </button>
+                      )
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={pagination.page >= pagination.totalPages}
+                      onClick={() => handlePageChange(pagination.page + 1)}
+                      className="surface-alt inline-flex items-center gap-1 h-8 px-2.5 rounded-md border text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    >
+                      <span>Próxima</span>
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                )}
+
+                {hasMoreMatches && onLoadMoreMatches && (
                   <button
-                    key={pageNum}
                     type="button"
-                    aria-current={pageNum === pagination.page ? 'page' : undefined}
-                    onClick={() => handlePageChange(pageNum)}
-                    className={`h-8 min-w-8 px-2 rounded-md text-xs font-mono-tabular font-semibold transition-colors ${
-                      pageNum === pagination.page
-                        ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)]'
-                        : 'surface-alt border text-slate-600 dark:text-slate-300 hover:border-[var(--game-accent)]'
-                    }`}
+                    disabled={loadingMoreMatches}
+                    onClick={() => onLoadMoreMatches()}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-semibold bg-[var(--game-accent)] text-[var(--game-accent-fg)] hover:opacity-90 disabled:opacity-60 disabled:cursor-not-allowed transition-opacity ml-1"
                   >
-                    {pageNum}
+                    {loadingMoreMatches ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>Carregando...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Carregar +15 partidas antigas</span>
+                      </>
+                    )}
                   </button>
-                ))}
-
-                <button
-                  type="button"
-                  disabled={pagination.page >= pagination.totalPages}
-                  onClick={() => handlePageChange(pagination.page + 1)}
-                  className="surface-alt inline-flex items-center gap-1 h-8 px-2.5 rounded-md border text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                >
-                  <span>Próxima</span>
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </button>
+                )}
               </div>
             </nav>
           )}

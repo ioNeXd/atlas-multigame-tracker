@@ -27,6 +27,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  computeAdaptiveSharpnessKernel,
   computeSquareStageSize,
   computeTrueMapRadiusPct,
   getAbilityShapeMeta,
@@ -35,6 +36,7 @@ import {
   type AbilityShape,
 } from '../lib/analytics';
 import { fetchLiveHeroDetail } from '../lib/gameRegistry';
+import { getSuperResolvedMapUrl } from '../lib/mapSuperRes';
 import { useI18n } from '../i18n/I18nContext';
 import type {
   GameAdapter,
@@ -48,6 +50,15 @@ import type {
 import { HeroPortrait } from './GameAssets';
 import { DeadlockSvgMapLayer, type DeadlockSvgLayer } from './maps/DeadlockSvgMap';
 import { LolSvgMapLayer } from './maps/LolSvgMap';
+
+const DEADLOCK_SURFACE_PNG =
+  'https://assets-bucket.deadlock-api.com/assets-api-res/images/maps/minimap_midtown_mid.png';
+const DEADLOCK_MID_TUNNELS_PNG =
+  'https://assets-bucket.deadlock-api.com/assets-api-res/images/maps/minimap_midtown_mid_tunnels.png';
+const DEADLOCK_RAT_TUNNELS_PNG =
+  'https://assets-bucket.deadlock-api.com/assets-api-res/images/maps/minimap_midtown_rat_tunnels.png';
+const LOL_COMMUNITY_DRAGON_MAP_PNG =
+  'https://raw.communitydragon.org/latest/game/assets/maps/info/map11/2dlevelminimap_base_baron1.png';
 
 interface TacticalMapViewProps {
   game: GameAdapter;
@@ -329,6 +340,12 @@ export function TacticalMapView({
     typeof window !== 'undefined' && window.innerWidth >= 1024
   );
 
+  // --- Official HD Satellite PNG Super-Resolution State (Zero Blur on 1x..4x Zoom) ---
+  const [enhancedSurfaceUrl, setEnhancedSurfaceUrl] = useState<string | null>(null);
+  const [enhancedOverlayUrl, setEnhancedOverlayUrl] = useState<string | null>(null);
+  const [surfaceLoadFailed, setSurfaceLoadFailed] = useState(false);
+  const [usedFallbackSurface, setUsedFallbackSurface] = useState(false);
+
   // --- Hover Tooltips (projected directly over hovered coordinate) ---
   const [hoveredStructure, setHoveredStructure] = useState<LiveMapObjective | null>(null);
   const [hoveredCamp, setHoveredCamp] = useState<LiveMapNeutralCamp | null>(null);
@@ -434,9 +451,77 @@ export function TacticalMapView({
     }
   }, [game.id, allHeroes]);
 
+  // Official satellite PNG sources for the active game
+  const primarySurfaceSource = useMemo(() => {
+    if (game.id === 'lol') {
+      return (
+        liveMapData?.primaryImageUrl ||
+        `https://ddragon.leagueoflegends.com/cdn/${ddragonVersion || game.ddragonVersion || '16.24.1'}/img/map/map11.png`
+      );
+    }
+    return liveMapData?.primaryImageUrl || DEADLOCK_SURFACE_PNG;
+  }, [game.id, liveMapData?.primaryImageUrl, ddragonVersion, game.ddragonVersion]);
+
+  const fallbackSurfaceSource = useMemo(() => {
+    if (game.id === 'lol') {
+      return LOL_COMMUNITY_DRAGON_MAP_PNG;
+    }
+    return DEADLOCK_SURFACE_PNG;
+  }, [game.id]);
+
+  const activeSurfaceSource = usedFallbackSurface ? fallbackSurfaceSource : primarySurfaceSource;
+
+  const activeTunnelSource = useMemo(() => {
+    if (game.id !== 'deadlock') return null;
+    if (deadlockLayer === 'mid_tunnels') return DEADLOCK_MID_TUNNELS_PNG;
+    if (deadlockLayer === 'underground') return DEADLOCK_RAT_TUNNELS_PNG;
+    return null;
+  }, [game.id, deadlockLayer]);
+
+  // Pre-enhance the official satellite PNG into a 2048x2048 sharpened HD texture
+  useEffect(() => {
+    let cancelled = false;
+    setEnhancedSurfaceUrl(null);
+    setSurfaceLoadFailed(false);
+    void getSuperResolvedMapUrl(activeSurfaceSource, {
+      targetSize: 2048,
+      sharpenAmount: game.id === 'lol' ? 0.68 : 0.56,
+    }).then((res) => {
+      if (!cancelled) {
+        setEnhancedSurfaceUrl(res.url);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSurfaceSource, game.id]);
+
+  // Pre-enhance Deadlock Mid/Rat Tunnel official PNG overlays when active
+  useEffect(() => {
+    if (!activeTunnelSource) {
+      setEnhancedOverlayUrl(null);
+      return;
+    }
+    let cancelled = false;
+    setEnhancedOverlayUrl(null);
+    void getSuperResolvedMapUrl(activeTunnelSource, {
+      targetSize: 2048,
+      sharpenAmount: 0.6,
+    }).then((res) => {
+      if (!cancelled) {
+        setEnhancedOverlayUrl(res.url);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTunnelSource]);
+
   // Reset board cleanly when switching games
   useEffect(() => {
     setDeadlockLayer('surface');
+    setUsedFallbackSurface(false);
+    setSurfaceLoadFailed(false);
     setStrokes([]);
     setArrows([]);
     setNotes([]);
@@ -875,6 +960,9 @@ export function TacticalMapView({
   const neutralCamps = liveMapData?.neutralCamps ?? [];
   const iconScale = 1 / Math.sqrt(zoom);
   const tokenScale = clamp(stageSize / 720, 0.72, 1);
+  const sharpness = useMemo(() => computeAdaptiveSharpnessKernel(zoom), [zoom]);
+  const displaySurfaceUrl = enhancedSurfaceUrl || activeSurfaceSource;
+  const displayTunnelUrl = activeTunnelSource ? enhancedOverlayUrl || activeTunnelSource : null;
 
   // Tooltip screen projection
   const hoveredTooltip = useMemo(() => {
@@ -1087,7 +1175,7 @@ export function TacticalMapView({
           style={{ width: `${stageSize}px`, height: `${stageSize}px` }}
           className={`relative shrink-0 overflow-hidden rounded-xl border border-[var(--theme-border)] bg-[#090D14] shadow-xl touch-none ${stageCursor}`}
         >
-          {/* MASTER PURE VECTOR SVG (Map + Structures + Camps + Ability Ranges + Drawings) */}
+          {/* MASTER TACTICAL SVG (HD Super-Resolved Official Satellite PNG + Adaptive Zoom Sharpening + Vector Overlays) */}
           <svg
             viewBox={`${vb.vbX} ${vb.vbY} ${vb.vbW} ${vb.vbH}`}
             preserveAspectRatio="xMidYMid meet"
@@ -1107,10 +1195,113 @@ export function TacticalMapView({
                   <path d="M 0 0 L 4.2 2.1 L 0 4.2 z" fill={c.hex} />
                 </marker>
               ))}
+              {/* Dynamic Unsharp-Mask SVG Filter that ramps smoothly with zoom (1.15x..4x) so satellite PNG never blurs */}
+              <filter
+                id="tactical-hd-sharpen"
+                x="-2%"
+                y="-2%"
+                width="104%"
+                height="104%"
+                colorInterpolationFilters="sRGB"
+              >
+                <feConvolveMatrix
+                  order="3"
+                  preserveAlpha="true"
+                  edgeMode="duplicate"
+                  kernelMatrix={sharpness.kernelMatrix}
+                />
+              </filter>
             </defs>
 
-            {/* 1. Pure Vector Base Map (Zero Blur at Any Zoom) */}
-            {game.id === 'lol' ? (
+            {/* 1. Official HD Super-Resolved Satellite Map (2048x2048 + Adaptive Zoom Sharpening) */}
+            {!surfaceLoadFailed ? (
+              <g id="tactical-satellite-base">
+                <rect x="0" y="0" width="100" height="100" fill="#090D14" />
+                <image
+                  href={displaySurfaceUrl}
+                  x="0"
+                  y="0"
+                  width="100"
+                  height="100"
+                  preserveAspectRatio="none"
+                  opacity={game.id === 'deadlock' && deadlockLayer !== 'surface' ? 0.44 : 1}
+                  filter={sharpness.active ? 'url(#tactical-hd-sharpen)' : undefined}
+                  onError={() => {
+                    if (!usedFallbackSurface && fallbackSurfaceSource !== primarySurfaceSource) {
+                      setUsedFallbackSurface(true);
+                    } else {
+                      setSurfaceLoadFailed(true);
+                    }
+                  }}
+                />
+
+                {/* Deadlock Official Mid Tunnels / Underground Rat Tunnels HD PNG Overlay */}
+                {game.id === 'deadlock' && displayTunnelUrl && (
+                  <image
+                    href={displayTunnelUrl}
+                    x="0"
+                    y="0"
+                    width="100"
+                    height="100"
+                    preserveAspectRatio="none"
+                    opacity={0.96}
+                    filter={sharpness.active ? 'url(#tactical-hd-sharpen)' : undefined}
+                  />
+                )}
+
+                {/* Crisp Vector Deadlock Transit Zip-Lines on Surface Layer */}
+                {game.id === 'deadlock' &&
+                  deadlockLayer === 'surface' &&
+                  liveMapData?.ziplinePaths &&
+                  liveMapData.ziplinePaths.length > 0 && (
+                    <g id="tactical-ziplines-overlay" pointerEvents="none" opacity={0.72}>
+                      {liveMapData.ziplinePaths.map((zp) => {
+                        if (!zp.points) return null;
+                        return (
+                          <polyline
+                            key={zp.id}
+                            points={zp.points}
+                            fill="none"
+                            stroke={zp.color || '#38BDF8'}
+                            strokeWidth={0.34 * iconScale}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeDasharray={`${0.9 * iconScale} ${0.55 * iconScale}`}
+                          />
+                        );
+                      })}
+                    </g>
+                  )}
+
+                {/* Optional Crisp Vector Tactical Coordinate Grid */}
+                {showGrid && (
+                  <g id="tactical-grid-overlay" pointerEvents="none" opacity={0.28}>
+                    {[10, 20, 30, 40, 50, 60, 70, 80, 90].map((pos) => (
+                      <g key={`grid-${pos}`}>
+                        <line
+                          x1={pos}
+                          y1={0}
+                          x2={pos}
+                          y2={100}
+                          stroke="#94A3B8"
+                          strokeWidth={pos === 50 ? 0.24 : 0.14}
+                          strokeDasharray={pos === 50 ? undefined : '0.8 0.8'}
+                        />
+                        <line
+                          x1={0}
+                          y1={pos}
+                          x2={100}
+                          y2={pos}
+                          stroke="#94A3B8"
+                          strokeWidth={pos === 50 ? 0.24 : 0.14}
+                          strokeDasharray={pos === 50 ? undefined : '0.8 0.8'}
+                        />
+                      </g>
+                    ))}
+                  </g>
+                )}
+              </g>
+            ) : game.id === 'lol' ? (
               <LolSvgMapLayer showGrid={showGrid} />
             ) : (
               <DeadlockSvgMapLayer

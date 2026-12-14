@@ -11,11 +11,13 @@ import {
   getDeadlockLeaderboard,
   getDeadlockLiveSync,
   getDeadlockMatchDetails,
+  getDeadlockMatchesBatch,
   getDeadlockPlayerProfile,
   getLolCatalog,
   getLolHeroDetail,
   getLolLeaderboard,
   getLolLiveSync,
+  getLolPlayerMatchesPage,
   getLolPlayerProfile,
   searchDeadlockPlayers,
   searchLolPlayers,
@@ -83,7 +85,8 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/games/lol/catalog', async (req, res) => {
   try {
     const forceRefresh = req.query.refresh === '1';
-    const catalog = await getLolCatalog(forceRefresh);
+    const provider = typeof req.query.provider === 'string' ? req.query.provider : 'riot_ddragon';
+    const catalog = await getLolCatalog(forceRefresh, provider);
     res.json(catalog);
   } catch (err) {
     sendApiError(res, err, 'Falha ao consultar Riot Data Dragon');
@@ -124,14 +127,38 @@ app.get('/api/games/lol/player-search', async (req, res) => {
 app.get('/api/games/lol/player/:riotId', async (req, res) => {
   try {
     const region = typeof req.query.region === 'string' ? req.query.region : undefined;
+    const provider = typeof req.query.provider === 'string' ? req.query.provider : undefined;
     const forceRefresh = req.query.refresh === '1';
     const profile = await getLolPlayerProfile(String(req.params.riotId || ''), {
       region,
+      provider,
       forceRefresh,
     });
     res.json(profile);
   } catch (err) {
     sendApiError(res, err, 'Falha ao buscar perfil de League of Legends');
+  }
+});
+
+app.get('/api/games/lol/player/:riotId/matches', async (req, res) => {
+  try {
+    const region = typeof req.query.region === 'string' ? req.query.region : undefined;
+    const provider = typeof req.query.provider === 'string' ? req.query.provider : undefined;
+    const puuid = typeof req.query.puuid === 'string' ? req.query.puuid : undefined;
+    const endedAt = typeof req.query.endedAt === 'string' ? req.query.endedAt : undefined;
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+    const forceRefresh = req.query.refresh === '1';
+    const payload = await getLolPlayerMatchesPage(String(req.params.riotId || ''), {
+      region,
+      provider,
+      puuid,
+      endedAt,
+      limit,
+      forceRefresh,
+    });
+    res.json(payload);
+  } catch (err) {
+    sendApiError(res, err, 'Falha ao carregar página de partidas de League of Legends');
   }
 });
 
@@ -142,7 +169,8 @@ app.get('/api/games/lol/player/:riotId', async (req, res) => {
 app.get('/api/games/deadlock/catalog', async (req, res) => {
   try {
     const forceRefresh = req.query.refresh === '1';
-    const catalog = await getDeadlockCatalog(forceRefresh);
+    const provider = typeof req.query.provider === 'string' ? req.query.provider : 'deadlock_api';
+    const catalog = await getDeadlockCatalog(forceRefresh, provider);
     res.json(catalog);
   } catch (err) {
     sendApiError(res, err, 'Falha ao consultar Deadlock API');
@@ -184,6 +212,7 @@ app.get('/api/games/deadlock/player/:accountId', async (req, res) => {
     const profile = await getDeadlockPlayerProfile(String(req.params.accountId || ''), {
       name: typeof req.query.name === 'string' ? req.query.name : undefined,
       avatar: typeof req.query.avatar === 'string' ? req.query.avatar : undefined,
+      provider: typeof req.query.provider === 'string' ? req.query.provider : undefined,
       forceRefresh: req.query.refresh === '1',
     });
     res.json(profile);
@@ -199,6 +228,21 @@ app.get('/api/games/deadlock/match/:matchId', async (req, res) => {
     res.json(details);
   } catch (err) {
     sendApiError(res, err, 'Falha ao consultar detalhes da partida Deadlock');
+  }
+});
+
+app.get('/api/games/deadlock/matches-batch', async (req, res) => {
+  try {
+    const rawIds = String(req.query.ids || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 6);
+    const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
+    const matches = await getDeadlockMatchesBatch(rawIds, accountId);
+    res.json({ matches });
+  } catch (err) {
+    sendApiError(res, err, 'Falha ao consultar lote de partidas Deadlock');
   }
 });
 

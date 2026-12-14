@@ -3,9 +3,12 @@ import type {
   CatalogItem,
   GameAdapter,
   HeroBaseStats,
+  LeaderboardEntryInfo,
   LinkedAccount,
   LiveGameCatalog,
+  LiveHeroBuildGroup,
   LiveHeroDetail,
+  LiveHeroRuneEntry,
   MatchParticipant,
   MatchRecord,
   MatchTimelinePoint,
@@ -220,6 +223,14 @@ export function applyPerspectiveToTierEntry(
   entry: TierEntry,
   provider: ApiProviderConfig
 ): TierEntry {
+  const hasOffsets =
+    provider.winrateOffset !== 0 ||
+    provider.pickrateMultiplier !== 1 ||
+    provider.kdaMultiplier !== 1;
+  if (!hasOffsets) {
+    return entry;
+  }
+
   const adjustedWin = Math.min(
     65,
     Math.max(38, Number((entry.winRate + provider.winrateOffset).toFixed(1)))
@@ -744,7 +755,7 @@ export function computePlayerPlayHabits(
 
   if (sessions.length === 0) {
     return {
-      peakHoursLabel: '20h – 23h',
+      peakHoursLabel: 'Sem dados',
       avgActiveSessionMinutes: 0,
       activeDaysPerWeek: 0,
       activityBuckets: emptyBuckets,
@@ -801,7 +812,7 @@ export function computePlayerPlayHabits(
   totalSessionSeconds += Math.max(300, (currentSessionEnd - currentSessionStart) / 1000);
 
   const avgActiveSessionMinutes = Math.max(
-    18,
+    1,
     Math.round(totalSessionSeconds / sessionCount / 60)
   );
 
@@ -842,156 +853,23 @@ function stableHashStr(str: string): number {
 export function buildLocalPlayerProfile(
   account: LinkedAccount,
   game: GameAdapter,
-  liveCatalog: LiveGameCatalog | null,
+  _liveCatalog: LiveGameCatalog | null,
   activeProvider: ApiProviderConfig
 ): PlayerProfileData {
-  const hash = stableHashStr(`${game.id}:${account.identifier}`);
-  const ddragonV = liveCatalog?.fullVersion || game.ddragonVersion || '16.24.1';
-  const heroesPool = liveCatalog?.heroes?.length ? liveCatalog.heroes : game.tierList;
-
-  const adjustedWr = Number(
-    Math.min(69, Math.max(41, account.winRate + activeProvider.winrateOffset * 0.6)).toFixed(1)
-  );
-  const adjustedKda = Number((account.avgKda * activeProvider.kdaMultiplier).toFixed(2));
-  const totalMatches = Math.max(10, account.recentMatchesCount);
-  const wins = Math.round((adjustedWr / 100) * totalMatches);
+  // Strictly honest linked-account snapshot without synthetic sessions, fake top heroes,
+  // or hardcoded game.matches fallbacks — full telemetry is populated solely by live API fetches.
+  const totalMatches = Math.max(0, account.recentMatchesCount || 0);
+  const winRate = Number((account.winRate || 0).toFixed(1));
+  const wins = totalMatches > 0 ? Math.round((winRate / 100) * totalMatches) : 0;
   const losses = Math.max(0, totalMatches - wins);
-  const totalPlaytimeSeconds = Math.round(account.hoursPlayed30d * 3600);
-
-  // Pick top 5 heroes anchored by real match history characters + catalog heroes
-  const matchHeroNames = Array.from(
-    new Set(game.matches.map((m) => m.playerCharacter.toLowerCase()))
-  );
-  const prioritized: TierEntry[] = [];
-  for (const name of matchHeroNames) {
-    const found = heroesPool.find(
-      (h) => h.name.toLowerCase() === name || h.assetKey.toLowerCase() === name
-    );
-    if (found && !prioritized.some((p) => p.id === found.id)) {
-      prioritized.push(found);
-    }
-  }
-  for (let i = 0; i < heroesPool.length && prioritized.length < 5; i++) {
-    const idx = (hash + i * 7) % heroesPool.length;
-    const candidate = heroesPool[idx];
-    if (candidate && !prioritized.some((p) => p.id === candidate.id)) {
-      prioritized.push(candidate);
-    }
-  }
-
-  const weights = [0.34, 0.25, 0.18, 0.13, 0.1];
-  const topHeroes: PlayerTopHeroStat[] = prioritized.slice(0, 5).map((h, idx) => {
-    const w = weights[idx] ?? 0.1;
-    const mCount = Math.max(2, Math.round(totalMatches * w));
-    const hWr = Number(
-      Math.min(76, Math.max(38, adjustedWr + (idx === 0 ? 4.2 : idx === 1 ? 1.8 : -1.5 * idx))).toFixed(1)
-    );
-    const hWins = Math.min(mCount, Math.round((hWr / 100) * mCount));
-    const hKda = Number(Math.max(1.4, adjustedKda + (idx === 0 ? 0.55 : -0.2 * idx)).toFixed(2));
-    return {
-      heroId: h.id,
-      assetKey: h.assetKey,
-      name: h.name,
-      role: h.functions?.[0] ?? h.role,
-      portraitUrl:
-        h.portraitUrl ??
-        (game.id === 'lol'
-          ? `https://ddragon.leagueoflegends.com/cdn/${ddragonV}/img/champion/${h.assetKey}.png`
-          : undefined),
-      matches: mCount,
-      wins: hWins,
-      winRate: hWr,
-      kda: hKda,
-      timePlayedSeconds: Math.round(totalPlaytimeSeconds * w),
-    };
-  });
-
-  // Preferred lane/role
-  const preferredRole =
-    game.id === 'lol'
-      ? game.matches[0]?.playerRole || topHeroes[0]?.role || 'Meio'
-      : topHeroes[0]?.role || 'Assassino';
-  const preferredRoleSharePct = 52 + (hash % 22);
-
-  // Build realistic multi-match sessions (2-3 back-to-back games per active session)
-  const baseNow = Date.now();
-  const peakStart = 19 + (hash % 3); // 19h..21h evening gamers typical peak
-  const syntheticSessions: Array<{ startTimestampMs: number; durationSeconds: number }> = [];
-  const totalSampled = Math.min(36, totalMatches);
-  let cursor = 0;
-  let dayIdx = 0;
-  while (cursor < totalSampled) {
-    const gamesInSession = 2 + ((hash + dayIdx) % 2); // 2 or 3 consecutive matches per session
-    const modeSlot = (hash + dayIdx * 5) % 10;
-    const sessionStartHour =
-      modeSlot < 6
-        ? (peakStart + (dayIdx % 2)) % 24
-        : modeSlot < 8
-          ? 14 + (dayIdx % 3)
-          : modeSlot === 8
-            ? 10
-            : 0;
-    const sessionBase = new Date(baseNow - dayIdx * 24 * 3600 * 1000);
-    sessionBase.setHours(sessionStartHour, (dayIdx * 17) % 50, 0, 0);
-    let currentMs = sessionBase.getTime();
-
-    for (let g = 0; g < gamesInSession && cursor < totalSampled; g++) {
-      const dur = 1650 + ((hash + cursor * 137) % 520);
-      syntheticSessions.push({
-        startTimestampMs: currentMs,
-        durationSeconds: dur,
-      });
-      // Next match starts 4-8 minutes after previous match ends
-      currentMs += (dur + 360) * 1000;
-      cursor += 1;
-    }
-    dayIdx += 1 + ((hash + dayIdx) % 2 === 0 ? 0 : 1);
-  }
-
-  const habits = computePlayerPlayHabits(syntheticSessions);
-
-  // Recent 8-match player performance curve
-  const performanceSeries: PlayerPerformancePoint[] = Array.from({ length: 8 }, (_, idx) => {
-    const hero = topHeroes[idx % topHeroes.length];
-    const isWin = ((hash + idx * 3) % 10) < Math.round(adjustedWr / 10);
-    const kdaVal = Number(
-      Math.max(1.1, adjustedKda + (isWin ? 0.9 : -0.7) + (((hash + idx * 17) % 10) - 5) * 0.18).toFixed(2)
-    );
-    const resBase = game.id === 'deadlock' ? 1240 : 425;
-    const dmgBase = game.id === 'deadlock' ? 1120 : 860;
-    const wrCum = Number(
-      Math.min(72, Math.max(40, adjustedWr - 3.2 + idx * 0.55 + (isWin ? 1.1 : -0.8))).toFixed(1)
-    );
-    return {
-      label: `P${idx + 1}`,
-      result: isWin ? 'win' : 'loss',
-      heroName: hero?.name ?? game.matches[0]?.playerCharacter ?? 'Herói',
-      kda: kdaVal,
-      resourcePerMin: Math.round(resBase + (isWin ? 75 : -45) + ((hash + idx * 29) % 85)),
-      damagePerMin: Math.round(dmgBase + (isWin ? 110 : -80) + ((hash + idx * 41) % 140)),
-      winRateCum: wrCum,
-    };
-  });
-
-  // Never inject hardcoded game.matches or unrelated global liveCatalog.liveMatches into a player's history
-  const combinedMatches: MatchRecord[] = [];
-
-  const avgDeaths = Number((3.6 + (hash % 18) * 0.1).toFixed(1));
-  const avgKills = Number((adjustedKda * avgDeaths * 0.52).toFixed(1));
-  const avgAssists = Number(Math.max(2.5, adjustedKda * avgDeaths - avgKills).toFixed(1));
-
-  // Official avatar: Riot Data Dragon profileicon for LoL, top hero portrait for Deadlock
-  const iconIds = [4568, 4645, 5367, 5027, 4882, 5495];
-  const avatarUrl =
-    game.id === 'lol'
-      ? `https://ddragon.leagueoflegends.com/cdn/${ddragonV}/img/profileicon/${iconIds[hash % iconIds.length]}.png`
-      : topHeroes[0]?.portraitUrl;
+  const totalPlaytimeSeconds = Math.round(Math.max(0, account.hoursPlayed30d || 0) * 3600);
+  const habits = computePlayerPlayHabits([]);
 
   return {
     gameId: game.id,
     identifier: account.identifier,
-    displayName: account.identifier,
-    avatarUrl,
+    displayName: account.displayName || account.identifier,
+    avatarUrl: undefined,
     steamProfileUrl:
       game.id === 'deadlock'
         ? steamAccountIdToProfileUrl(account.identifier) ?? undefined
@@ -1001,25 +879,26 @@ export function buildLocalPlayerProfile(
     rankImageUrl: getRankEmblemUrl(game.id, account.rankLabel) ?? undefined,
     lpOrRating: account.lpOrRating,
     sourceMode: 'linked-account',
-    sourceLabel: `${activeProvider.shortName} · Conta salva no cookie`,
+    sourceLabel: `${activeProvider.shortName} · Conta salva (aguardando sincronização ao vivo)`,
+    providerId: activeProvider.id,
     totalMatches,
     wins,
     losses,
-    winRate: adjustedWr,
-    avgKda: adjustedKda,
-    avgKills,
-    avgDeaths,
-    avgAssists,
+    winRate,
+    avgKda: Number((account.avgKda || 0).toFixed(2)),
+    avgKills: 0,
+    avgDeaths: 0,
+    avgAssists: 0,
     totalPlaytimeSeconds,
     avgActiveSessionMinutes: habits.avgActiveSessionMinutes,
     activeDaysPerWeek: habits.activeDaysPerWeek,
-    preferredRole,
-    preferredRoleSharePct,
+    preferredRole: '',
+    preferredRoleSharePct: 0,
     peakHoursLabel: habits.peakHoursLabel,
     activityBuckets: habits.activityBuckets,
-    topHeroes,
-    performanceSeries,
-    matches: combinedMatches,
+    topHeroes: [],
+    performanceSeries: [],
+    matches: [],
   };
 }
 
@@ -2051,50 +1930,80 @@ export function computeCrossGameComparison(
       }
     }
 
-    // Aggregate official match telemetry (damage, economy/giro, damage taken, healing, objectives)
-    const matches = matchesByGame[game.id] ?? game.matches ?? [];
+    // Aggregate official match telemetry strictly from real fetched matches (NEVER hardcoded game.matches or fake baselines!)
+    const matches = matchesByGame[game.id] ?? [];
     const baseline = GAME_METRIC_BASELINES[game.id] ?? { dpm: 800, ecoPerMin: 500 };
 
     let dpmSum = 0;
+    let dpmCount = 0;
     let dmgMatchSum = 0;
+    let dmgMatchCount = 0;
     let ecoMinSum = 0;
+    let ecoMinCount = 0;
     let ecoMatchSum = 0;
+    let ecoMatchCount = 0;
     let dmgTakenMinSum = 0;
+    let dmgTakenCount = 0;
     let healingSum = 0;
+    let healingCount = 0;
     let objDmgSum = 0;
+    let objDmgCount = 0;
     let durSum = 0;
 
     if (matches.length > 0) {
       for (const m of matches) {
         const durMin = Math.max(1, m.durationSeconds / 60);
         const me = m.participants.find((p) => p.isCurrentUser) ?? m.participants[0];
-        dpmSum += m.damagePerMin;
-        dmgMatchSum += me ? me.damageToHeroes : Math.round(m.damagePerMin * durMin);
-        ecoMinSum += m.resourcePerMin;
-        ecoMatchSum += me ? me.resourceTotal : Math.round(m.resourcePerMin * durMin);
-        dmgTakenMinSum += me ? me.damageTaken / durMin : 650;
-        healingSum += me ? me.healingDone : 3200;
-        objDmgSum += me ? me.objectiveDamage : 4500;
+        if (m.damagePerMin > 0) {
+          dpmSum += m.damagePerMin;
+          dpmCount += 1;
+        }
+        const realDmg = me && me.damageToHeroes > 0 ? me.damageToHeroes : m.damagePerMin > 0 ? Math.round(m.damagePerMin * durMin) : 0;
+        if (realDmg > 0) {
+          dmgMatchSum += realDmg;
+          dmgMatchCount += 1;
+        }
+        if (m.resourcePerMin > 0) {
+          ecoMinSum += m.resourcePerMin;
+          ecoMinCount += 1;
+        }
+        const realEco = me && me.resourceTotal > 0 ? me.resourceTotal : m.resourcePerMin > 0 ? Math.round(m.resourcePerMin * durMin) : 0;
+        if (realEco > 0) {
+          ecoMatchSum += realEco;
+          ecoMatchCount += 1;
+        }
+        if (me && me.damageTaken > 0) {
+          dmgTakenMinSum += me.damageTaken / durMin;
+          dmgTakenCount += 1;
+        }
+        if (me && me.healingDone > 0) {
+          healingSum += me.healingDone;
+          healingCount += 1;
+        }
+        if (me && me.objectiveDamage > 0) {
+          objDmgSum += me.objectiveDamage;
+          objDmgCount += 1;
+        }
         durSum += m.durationSeconds;
       }
     }
 
     const mCount = matches.length;
-    const avgDamagePerMin = mCount > 0 ? Math.round(dpmSum / mCount) : baseline.dpm;
-    const avgDamagePerMatch = mCount > 0 ? Math.round(dmgMatchSum / mCount) : baseline.dpm * 30;
-    const avgEconomyPerMin = mCount > 0 ? Math.round(ecoMinSum / mCount) : baseline.ecoPerMin;
-    const avgEconomyPerMatch = mCount > 0 ? Math.round(ecoMatchSum / mCount) : baseline.ecoPerMin * 30;
-    const avgDamageTakenPerMin = mCount > 0 ? Math.round(dmgTakenMinSum / mCount) : 640;
-    const avgHealingPerMatch = mCount > 0 ? Math.round(healingSum / mCount) : 3400;
-    const avgObjectiveDamage = mCount > 0 ? Math.round(objDmgSum / mCount) : 4800;
-    const avgMatchDurationSec = mCount > 0 ? Math.round(durSum / mCount) : 1860;
+    const avgDamagePerMin = dpmCount > 0 ? Math.round(dpmSum / dpmCount) : 0;
+    const avgDamagePerMatch = dmgMatchCount > 0 ? Math.round(dmgMatchSum / dmgMatchCount) : 0;
+    const avgEconomyPerMin = ecoMinCount > 0 ? Math.round(ecoMinSum / ecoMinCount) : 0;
+    const avgEconomyPerMatch = ecoMatchCount > 0 ? Math.round(ecoMatchSum / ecoMatchCount) : 0;
+    const avgDamageTakenPerMin = dmgTakenCount > 0 ? Math.round(dmgTakenMinSum / dmgTakenCount) : 0;
+    const avgHealingPerMatch = healingCount > 0 ? Math.round(healingSum / healingCount) : 0;
+    const avgObjectiveDamage = objDmgCount > 0 ? Math.round(objDmgSum / objDmgCount) : 0;
+    const avgMatchDurationSec = mCount > 0 ? Math.round(durSum / mCount) : 0;
 
     const normalizedScores = {
       ranking: clampScore(bestRank.betterThanPercent),
-      winRate: clampScore(((weightedWr - 35) / 35) * 100),
-      kda: clampScore(((weightedKda - 0.8) / 4.2) * 100),
-      damage: clampScore((avgDamagePerMin / baseline.dpm) * 72),
-      economy: clampScore((avgEconomyPerMin / baseline.ecoPerMin) * 72),
+      winRate: weightedWr > 0 ? clampScore(((weightedWr - 35) / 35) * 100) : 0,
+      kda: weightedKda > 0 ? clampScore(((weightedKda - 0.8) / 4.2) * 100) : 0,
+      damage: avgDamagePerMin > 0 ? clampScore((avgDamagePerMin / baseline.dpm) * 72) : 0,
+      economy: avgEconomyPerMin > 0 ? clampScore((avgEconomyPerMin / baseline.ecoPerMin) * 72) : 0,
     };
 
     const cleanEconomyName = (game.resourceShort || game.resourceUnit || 'Ouro')
@@ -2107,7 +2016,12 @@ export function computeCrossGameComparison(
       shortName: game.shortName,
       accentColor: game.theme.accent,
       accountsCount: gameAccounts.length,
-      primaryIdentifier: bestAcc.identifier,
+      primaryIdentifier:
+        bestAcc.displayName &&
+        bestAcc.displayName.trim().length > 0 &&
+        !isSyntheticSteamDisplayName(bestAcc.displayName)
+          ? bestAcc.displayName
+          : bestAcc.identifier,
       region: bestAcc.region,
       rankLabel: bestAcc.rankLabel,
       lpOrRating: bestAcc.lpOrRating,
@@ -2134,11 +2048,11 @@ export function computeCrossGameComparison(
     });
   }
 
-  // Recent combined form STRICTLY across games linked to the active profile/accounts
+  // Recent combined form STRICTLY across real matches belonging to the active profile/accounts
   const linkedGameIds = new Set(perGame.map((g) => g.gameId));
   const allMatches = games
     .filter((g) => linkedGameIds.has(g.id))
-    .flatMap((g) => matchesByGame[g.id] ?? g.matches ?? [])
+    .flatMap((g) => matchesByGame[g.id] ?? [])
     .sort((a, b) => b.timestampMs - a.timestampMs);
   const recentForm = allMatches.slice(0, 8).map((m) => m.result);
 
@@ -2543,7 +2457,8 @@ export interface FriendVsPrincipalComparison {
 
 export function computeProfileSummary(
   profile: PlayerProfileGroup,
-  games: GameAdapter[] = []
+  games: GameAdapter[] = [],
+  livePlayerProfiles?: Record<string, PlayerProfileData>
 ): ProfileSummaryStats {
   const accounts = profile.linkedAccounts ?? [];
   if (accounts.length === 0) {
@@ -2582,10 +2497,12 @@ export function computeProfileSummary(
     ).toFixed(2)
   );
 
-  // Estimate global percentile & combat indices weighted by account hours/matches
+  // Compute global percentile & combat indices; when livePlayerProfiles is provided, strictly use real API match telemetry
   let weightedTop = 0;
-  let weightedDpm = 0;
-  let weightedEco = 0;
+  let realDpmSum = 0;
+  let realDpmCount = 0;
+  let realEcoSum = 0;
+  let realEcoCount = 0;
   const distinctGames = new Set<string>();
 
   for (const acc of accounts) {
@@ -2594,25 +2511,35 @@ export function computeProfileSummary(
     const rankEst = estimateRankPercentile(acc.gameId, acc.rankLabel);
     weightedTop += rankEst.topPercent * weight;
 
-    const baseline = GAME_METRIC_BASELINES[acc.gameId] ?? { dpm: 800, ecoPerMin: 550 };
-    const kdaFactor = Math.max(0.7, Math.min(1.45, acc.avgKda / 3.0));
-    const wrFactor = Math.max(0.85, Math.min(1.2, acc.winRate / 52));
-    weightedDpm += baseline.dpm * kdaFactor * wrFactor * weight;
-    weightedEco += baseline.ecoPerMin * (0.9 + (acc.winRate - 45) * 0.012) * weight;
+    if (livePlayerProfiles) {
+      const live =
+        livePlayerProfiles[acc.id] ??
+        (acc.identifier
+          ? livePlayerProfiles[`${acc.gameId}:${acc.identifier.toLowerCase()}`]
+          : undefined);
+      for (const m of live?.matches ?? []) {
+        if (m.damagePerMin > 0) {
+          realDpmSum += m.damagePerMin;
+          realDpmCount += 1;
+        }
+        if (m.resourcePerMin > 0) {
+          realEcoSum += m.resourcePerMin;
+          realEcoCount += 1;
+        }
+      }
+    }
   }
 
   const globalTopPercent = Number(Math.max(0.1, Math.min(99.5, weightedTop / totalMatches)).toFixed(1));
   const globalBetterThanPercent = Number((100 - globalTopPercent).toFixed(1));
-  const avgDamagePerMin = Math.round(weightedDpm / totalMatches);
-  const avgEconomyPerMin = Math.round(weightedEco / totalMatches);
+  const avgDamagePerMin = realDpmCount > 0 ? Math.round(realDpmSum / realDpmCount) : 0;
+  const avgEconomyPerMin = realEcoCount > 0 ? Math.round(realEcoSum / realEcoCount) : 0;
 
-  // If games list was passed, refine with cross-game helper when accounts match games
   const rankScore = globalBetterThanPercent;
-  const wrScore = clampScore(50 + (winRate - 50) * 3.2);
-  const kdaScore = clampScore((avgKda / 4.2) * 100);
+  const wrScore = winRate > 0 ? clampScore(50 + (winRate - 50) * 3.2) : 0;
+  const kdaScore = avgKda > 0 ? clampScore((avgKda / 4.2) * 100) : 0;
   const compositeScore = Number((rankScore * 0.45 + wrScore * 0.3 + kdaScore * 0.25).toFixed(1));
 
-  // Keep games parameter referenced cleanly for optional future per-game weighting
   void games;
 
   return {
@@ -2635,13 +2562,16 @@ export function computeProfileSummary(
 
 export function comparePrincipalWithFriends(
   profiles: PlayerProfileGroup[],
-  games: GameAdapter[] = []
+  games: GameAdapter[] = [],
+  livePlayerProfiles?: Record<string, PlayerProfileData>
 ): {
   principal: ProfileSummaryStats | null;
   friends: FriendVsPrincipalComparison[];
   allSummaries: ProfileSummaryStats[];
 } {
-  const allSummaries = profiles.map((p) => computeProfileSummary(p, games));
+  const allSummaries = profiles.map((p) =>
+    computeProfileSummary(p, games, livePlayerProfiles)
+  );
   const principal = allSummaries.find((s) => s.role === 'main') ?? allSummaries[0] ?? null;
 
   if (!principal) {
@@ -3170,136 +3100,32 @@ export function buildAccountScopedMatches(
   activeProfileId?: string,
   livePlayerProfiles?: Record<string, PlayerProfileData>
 ): Record<string, MatchRecord[]> {
-  const now = Date.now();
-  const DAY = 24 * 60 * 60 * 1000;
+  // STRICT REAL-PLAYER MODE: ALWAYS aggregate ONLY real fetched matches belonging to
+  // the user's linked accounts — NEVER fall back to hardcoded game.matches, random global
+  // liveCatalogs.liveMatches, or hash-jittered synthetic match generation.
   const map: Record<string, MatchRecord[]> = {};
-
-  // STRICT REAL-PLAYER MODE: when livePlayerProfiles map is supplied by the app shell,
-  // use ONLY the real fetched matches belonging to the user's linked accounts — NEVER
-  // fall back to hardcoded game.matches or random global liveCatalogs.liveMatches.
-  if (livePlayerProfiles !== undefined) {
-    for (const game of games) {
-      const gameAccounts = accounts.filter((a) => a.gameId === game.id);
-      if (gameAccounts.length === 0) continue;
-
-      const seen = new Set<string>();
-      const realMatches: MatchRecord[] = [];
-      for (const acc of gameAccounts) {
-        const direct =
-          livePlayerProfiles[acc.id] ??
-          livePlayerProfiles[`${acc.gameId}:${acc.identifier.toLowerCase()}`];
-        if (!direct?.matches?.length) continue;
-        for (const m of direct.matches) {
-          if (!seen.has(m.id)) {
-            seen.add(m.id);
-            realMatches.push(m);
-          }
-        }
-      }
-      realMatches.sort((a, b) => b.timestampMs - a.timestampMs);
-      map[game.id] = realMatches;
-    }
-    return map;
-  }
+  const liveMap = livePlayerProfiles ?? {};
 
   for (const game of games) {
     const gameAccounts = accounts.filter((a) => a.gameId === game.id);
     if (gameAccounts.length === 0) continue;
 
-    const primaryAcc = gameAccounts[0];
-    const scopeKey = `${activeProfileId || 'default'}:${game.id}:${gameAccounts
-      .map((a) => `${a.id}:${a.identifier}:${a.winRate}:${a.avgKda}`)
-      .join('|')}`;
-    const seed = hashProfileSeed(scopeKey);
-
-    const liveList = liveCatalogs?.[game.id]?.liveMatches ?? [];
     const seen = new Set<string>();
-    const basePool: MatchRecord[] = [];
-
-    for (const m of liveList) {
-      if (!seen.has(m.id)) {
-        seen.add(m.id);
-        basePool.push(m);
+    const realMatches: MatchRecord[] = [];
+    for (const acc of gameAccounts) {
+      const direct =
+        liveMap[acc.id] ??
+        liveMap[`${acc.gameId}:${acc.identifier.toLowerCase()}`];
+      if (!direct?.matches?.length) continue;
+      for (const m of direct.matches) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id);
+          realMatches.push(m);
+        }
       }
     }
-    for (const m of game.matches) {
-      if (!seen.has(m.id)) {
-        seen.add(m.id);
-        basePool.push(m);
-      }
-    }
-    if (basePool.length === 0) {
-      map[game.id] = [];
-      continue;
-    }
-
-    const shift = seed % basePool.length;
-    const rotatedPool = basePool.map((_, i) => basePool[(i + shift) % basePool.length]);
-
-    const totalW = gameAccounts.reduce((s, a) => s + Math.max(1, a.recentMatchesCount), 0);
-    const accWr =
-      gameAccounts.reduce((s, a) => s + a.winRate * Math.max(1, a.recentMatchesCount), 0) / totalW;
-    const accKda =
-      gameAccounts.reduce((s, a) => s + a.avgKda * Math.max(1, a.recentMatchesCount), 0) / totalW;
-    const wrProb = Math.max(0.2, Math.min(0.85, accWr / 100));
-
-    const baseOffsetsDays = [0.18, 1.4, 3.8, 9.2, 13.1, 21.5];
-    const timeJitterHours = ((seed >> 4) % 9) / 24;
-    const targetCount = Math.max(6, Math.min(8, rotatedPool.length));
-
-    const scoped: MatchRecord[] = [];
-    for (let i = 0; i < targetCount; i++) {
-      const tpl = rotatedPool[i % rotatedPool.length];
-      const matchHash = hashProfileSeed(`${scopeKey}#m${i}`);
-      const roll = (matchHash % 1000) / 1000;
-      const result: 'win' | 'loss' = roll < wrProb ? 'win' : 'loss';
-
-      const kdaScale = Math.max(0.65, Math.min(1.45, accKda / 3.1));
-      const baseKills = Math.max(1, Math.round(tpl.kills * kdaScale + ((matchHash % 5) - 2)));
-      const baseDeaths = Math.max(
-        1,
-        Math.round(tpl.deaths / kdaScale + (result === 'loss' ? 2 : -1) + (((matchHash >> 3) % 3) - 1))
-      );
-      const baseAssists = Math.max(1, Math.round(tpl.assists * kdaScale + (((matchHash >> 6) % 5) - 2)));
-
-      const daysAgo = (baseOffsetsDays[i] ?? 24 + i * 1.5) + timeJitterHours;
-      const hoursAgo = Math.max(1, Math.round(daysAgo * 24));
-      const playedAtLabel =
-        hoursAgo < 24
-          ? `Há ${hoursAgo}h`
-          : hoursAgo < 48
-            ? 'Há 1 dia'
-            : `Há ${Math.round(daysAgo)} dias`;
-
-      const dpmMult = (result === 'win' ? 1.04 : 0.91) * (0.9 + ((matchHash >> 9) % 21) / 100);
-      const ecoMult = (result === 'win' ? 1.03 : 0.93) * (0.92 + ((matchHash >> 12) % 17) / 100);
-
-      scoped.push({
-        ...tpl,
-        id: `${tpl.id}-${primaryAcc.id}-${i}`,
-        result,
-        kills: baseKills,
-        deaths: baseDeaths,
-        assists: baseAssists,
-        damagePerMin: Math.max(280, Math.round(tpl.damagePerMin * dpmMult)),
-        resourcePerMin: Math.max(220, Math.round(tpl.resourcePerMin * ecoMult)),
-        timestampMs: now - Math.round(daysAgo * DAY),
-        playedAtLabel,
-        participants: tpl.participants.map((p) =>
-          p.isCurrentUser
-            ? {
-                ...p,
-                playerName: primaryAcc.identifier,
-                kills: baseKills,
-                deaths: baseDeaths,
-                assists: baseAssists,
-              }
-            : p
-        ),
-      });
-    }
-
-    map[game.id] = scoped.sort((a, b) => b.timestampMs - a.timestampMs);
+    realMatches.sort((a, b) => b.timestampMs - a.timestampMs);
+    map[game.id] = realMatches;
   }
 
   return map;
@@ -3904,7 +3730,7 @@ export interface OpggV3GameParticipantRaw {
   team_key?: string;
   champion_id?: number;
   position?: string;
-  items?: Array<number | null>;
+  items?: Array<number | { id?: number } | null>;
   trinket_item?: number | null;
   stats?: {
     kill?: number;
@@ -3922,6 +3748,13 @@ export interface OpggV3GameParticipantRaw {
     vision_score?: number;
     result?: string;
     op_score?: number;
+    item0?: number;
+    item1?: number;
+    item2?: number;
+    item3?: number;
+    item4?: number;
+    item5?: number;
+    item6?: number;
   };
 }
 
@@ -3998,6 +3831,7 @@ export function parseOpggV3GamesPayload(
     ddragonVersion: string;
     heroes: TierEntry[];
     catalogItems: CatalogItem[];
+    extraItemsById?: Readonly<Record<string, { name: string; iconUrl: string; cost?: number }>>;
     nowMs?: number;
   }
 ): ParsedOpggV3GamesResult {
@@ -4013,7 +3847,9 @@ export function parseOpggV3GamesPayload(
   }
 
   const targetLower = ctx.targetRiotId.trim().toLowerCase();
+  const targetCompact = targetLower.replace(/\s+/g, '');
   const targetGameNameLower = targetLower.split('#')[0];
+  const targetGameNameCompact = targetGameNameLower.replace(/\s+/g, '');
   const nowMs = ctx.nowMs ?? Date.now();
 
   const FALLBACK_LOL_TRINKET_NAMES: Record<string, string> = {
@@ -4024,18 +3860,38 @@ export function parseOpggV3GamesPayload(
     '3513': 'Olho do Arauto',
   };
 
-  const resolveItemSlot = (rawItemId?: number | null): ParticipantItemSlot | undefined => {
-    const idNum = Number(rawItemId || 0);
+  const extractRawItemId = (rawItem?: number | { id?: number } | null): number => {
+    if (rawItem === null || rawItem === undefined) return 0;
+    if (typeof rawItem === 'object') return Number(rawItem.id || 0);
+    return Number(rawItem || 0);
+  };
+
+  const resolveItemSlot = (
+    rawItem?: number | { id?: number } | null
+  ): ParticipantItemSlot | undefined => {
+    const idNum = extractRawItemId(rawItem);
     if (!Number.isFinite(idNum) || idNum <= 0) return undefined;
     const idStr = String(idNum);
     const cat = itemById.get(idStr);
+    const extra = ctx.extraItemsById?.[idStr];
+    // For 6-digit Arena items (22xxxx), also allow falling back to base 4-digit item if not directly indexed
+    const arenaBaseId = idStr.length === 6 && idStr.startsWith('22') ? idStr.slice(2) : null;
+    const arenaBaseCat = arenaBaseId ? itemById.get(arenaBaseId) : undefined;
+    const arenaBaseExtra = arenaBaseId ? ctx.extraItemsById?.[arenaBaseId] : undefined;
     return {
-      name: cat?.name || FALLBACK_LOL_TRINKET_NAMES[idStr] || `Item #${idStr}`,
+      name:
+        cat?.name ||
+        extra?.name ||
+        FALLBACK_LOL_TRINKET_NAMES[idStr] ||
+        arenaBaseCat?.name ||
+        arenaBaseExtra?.name ||
+        `Item #${idStr}`,
       officialId: idStr,
       iconUrl:
         cat?.iconUrl ||
+        extra?.iconUrl ||
         `https://ddragon.leagueoflegends.com/cdn/${ctx.ddragonVersion}/img/item/${idStr}.png`,
-      cost: cat?.cost,
+      cost: cat?.cost ?? extra?.cost ?? arenaBaseCat?.cost ?? arenaBaseExtra?.cost,
     };
   };
 
@@ -4065,7 +3921,8 @@ export function parseOpggV3GamesPayload(
         const gn = (p.summoner?.game_name || p.summoner?.name || '').trim().toLowerCase();
         const tag = (p.summoner?.tagline || '').trim().toLowerCase();
         if (gn && tag && `${gn}#${tag}` === targetLower) return true;
-        return gn === targetGameNameLower;
+        if (gn && tag && `${gn}#${tag}`.replace(/\s+/g, '') === targetCompact) return true;
+        return gn === targetGameNameLower || gn.replace(/\s+/g, '') === targetGameNameCompact;
       });
     if (!meRaw) continue;
 
@@ -4074,6 +3931,7 @@ export function parseOpggV3GamesPayload(
     const parsedTs = g.created_at ? Date.parse(g.created_at) : NaN;
     const timestampMs = Number.isFinite(parsedTs) ? parsedTs : nowMs - idx * 3600 * 1000;
     const myTeamKey = (meRaw.team_key || 'BLUE').toUpperCase();
+    const isStandardBlueRed = myTeamKey === 'BLUE' || myTeamKey === 'RED';
     const myWon = String(meRaw.stats?.result || '').toUpperCase() === 'WIN';
 
     const participants: MatchParticipant[] = g.participants.map((p) => {
@@ -4103,13 +3961,33 @@ export function parseOpggV3GamesPayload(
       const vision = Number(p.stats?.vision_score) || 0;
       const opScore = Number(p.stats?.op_score);
 
-      const items = (Array.isArray(p.items) ? p.items : [])
+      const rawItemList =
+        Array.isArray(p.items) && p.items.length > 0
+          ? p.items
+          : [
+              p.stats?.item0,
+              p.stats?.item1,
+              p.stats?.item2,
+              p.stats?.item3,
+              p.stats?.item4,
+              p.stats?.item5,
+            ];
+      const items = rawItemList
+        .slice(0, 6)
         .map((id) => resolveItemSlot(id))
-        .filter((slot): slot is ParticipantItemSlot => Boolean(slot))
-        .slice(0, 6);
-      const trinket = resolveItemSlot(p.trinket_item);
-      const team: 'teamA' | 'teamB' =
-        (p.team_key || 'BLUE').toUpperCase() === 'BLUE' ? 'teamA' : 'teamB';
+        .filter((slot): slot is ParticipantItemSlot => Boolean(slot));
+      const rawTrinket =
+        p.trinket_item ?? p.stats?.item6 ?? (Array.isArray(p.items) && p.items.length > 6 ? p.items[6] : undefined);
+      const trinket = resolveItemSlot(rawTrinket);
+      const pTeamKey = (p.team_key || '').toUpperCase();
+      // Standard 5v5/ARAM uses BLUE/RED; Arena & multi-team modes group the player's own squad into teamA and all opponents into teamB
+      const team: 'teamA' | 'teamB' = isStandardBlueRed
+        ? pTeamKey === 'BLUE'
+          ? 'teamA'
+          : 'teamB'
+        : pTeamKey === myTeamKey
+          ? 'teamA'
+          : 'teamB';
 
       // Track real frequent mates / enemies across the 30-match sample
       if (!isMe && gName) {
@@ -4192,7 +4070,8 @@ export function parseOpggV3GamesPayload(
       resourcePerMin: Math.round(mePart.resourceTotal / durationMin),
       damagePerMin: Math.round(mePart.damageToHeroes / durationMin),
       isLiveApiMatch: true,
-      detailsLoaded: true,
+      rawMatchId: matchId,
+      detailsLoaded: participants.length >= 2,
       damageComposition: {
         primaryLabel: 'Físico',
         primaryPct: physPct,
@@ -4201,8 +4080,8 @@ export function parseOpggV3GamesPayload(
         utilityLabel: 'Verdadeiro',
         utilityPct: trueDmg > 0 ? truePct : Math.max(0, 100 - physPct - magicPct),
       },
-      teamAName: 'Time Azul',
-      teamBName: 'Time Vermelho',
+      teamAName: isStandardBlueRed ? 'Time Azul' : 'Seu Time',
+      teamBName: isStandardBlueRed ? 'Time Vermelho' : 'Adversários',
       teamAKills,
       teamBKills,
       participants,
@@ -4236,6 +4115,727 @@ export function parseOpggV3GamesPayload(
     frequentEnemies: toRelations(enemyAgg),
   };
 }
+
+/**
+ * Pure selector identifying which visible matches on the current MatchHistory page still need
+ * full metadata hydration (items + all participants) and are not yet cached or in-flight.
+ */
+export function selectMatchesNeedingHydration(
+  visibleMatches: MatchRecord[],
+  skipMatchIds: ReadonlySet<string>
+): MatchRecord[] {
+  const result: MatchRecord[] = [];
+  const seen = new Set<string>();
+  for (const m of visibleMatches) {
+    const missingParticipants = !Array.isArray(m.participants) || m.participants.length < 2;
+    const isAlreadyComplete = m.detailsLoaded === true && !missingParticipants;
+    if (!m.rawMatchId || isAlreadyComplete) continue;
+    if (skipMatchIds.has(m.id) || seen.has(m.id)) continue;
+    seen.add(m.id);
+    result.push(m);
+  }
+  return result;
+}
+
+/**
+ * Pure merger that replaces unhydrated match stubs with freshly fetched batch metadata
+ * while preserving exact chronological ordering.
+ */
+export function mergeEnrichedMatches(
+  baseMatches: MatchRecord[],
+  enrichedById: Readonly<Record<string, MatchRecord>>
+): MatchRecord[] {
+  if (Object.keys(enrichedById).length === 0) return baseMatches;
+  return baseMatches.map((m) => enrichedById[m.id] ?? m);
+}
+
+/**
+ * Pure paginator merger that appends newly fetched older match pages while deduplicating by ID
+ * and upgrading any incomplete match stubs with richer participant/item payloads.
+ */
+export function mergePaginatedMatches(
+  existing: MatchRecord[],
+  incoming: MatchRecord[]
+): MatchRecord[] {
+  if (incoming.length === 0) return existing;
+  const byId = new Map<string, MatchRecord>();
+  const order: string[] = [];
+
+  for (const m of existing) {
+    if (!byId.has(m.id)) {
+      order.push(m.id);
+    }
+    byId.set(m.id, m);
+  }
+
+  for (const m of incoming) {
+    const prev = byId.get(m.id);
+    if (!prev) {
+      order.push(m.id);
+      byId.set(m.id, m);
+    } else {
+      const prevParts = prev.participants?.length ?? 0;
+      const nextParts = m.participants?.length ?? 0;
+      const prevItems = prev.participants?.find((p) => p.isCurrentUser)?.items?.length ?? 0;
+      const nextItems = m.participants?.find((p) => p.isCurrentUser)?.items?.length ?? 0;
+      if (nextParts > prevParts || (nextParts >= prevParts && nextItems > prevItems)) {
+        byId.set(m.id, m);
+      }
+    }
+  }
+
+  return order.map((id) => byId.get(id)!).filter(Boolean);
+}
+
+/**
+ * Computes a normalized 3×3 unsharp-mask SVG `<feConvolveMatrix>` kernel whose edge-crispening
+ * strength scales smoothly with zoom (`1x`–`4x`) so official satellite PNG maps remain sharp
+ * without halo artifacts when zoomed in.
+ */
+export function computeAdaptiveSharpnessKernel(zoom: number): {
+  active: boolean;
+  strength: number;
+  kernelMatrix: string;
+} {
+  const clampedZoom = Math.max(1, Math.min(4, Number.isFinite(zoom) ? zoom : 1));
+  if (clampedZoom <= 1.15) {
+    return { active: false, strength: 0, kernelMatrix: '0 0 0 0 1 0 0 0 0' };
+  }
+  // Smooth progressive crispening: 0.14 at 1.5x up to 0.42 at 4.0x
+  const t = Math.min(1, (clampedZoom - 1.15) / 2.85);
+  const s = Number((0.1 + t * 0.34).toFixed(3));
+  const center = Number((1 + 4 * s).toFixed(3));
+  const edge = Number((-s).toFixed(3));
+  return {
+    active: true,
+    strength: s,
+    kernelMatrix: `0 ${edge} 0 ${edge} ${center} ${edge} 0 ${edge} 0`,
+  };
+}
+
+// =============================================================================
+// CHOSEN-API PROFILE SYNC HELPERS & REAL WINRATE TREND AGGREGATION
+// =============================================================================
+
+export function getDefaultProviderIdForGame(gameId: string): string {
+  if (gameId === 'lol') return 'riot_ddragon';
+  if (gameId === 'deadlock') return 'deadlock_api';
+  return 'default';
+}
+
+/**
+ * Builds a deterministic cache key combining game, player identifier, and chosen API provider
+ * so switching API providers immediately isolates and re-fetches profile telemetry.
+ */
+export function getProfileSyncCacheKey(
+  gameId: string,
+  identifier: string,
+  providerId?: string
+): string {
+  const effectiveProvider = providerId || getDefaultProviderIdForGame(gameId);
+  return `${gameId.trim().toLowerCase()}:${identifier.trim().toLowerCase()}:${effectiveProvider.trim().toLowerCase()}`;
+}
+
+/**
+ * Returns true only if the cached PlayerProfileData was fetched from the exact chosen API provider.
+ */
+export function isProfileSyncedWithProvider(
+  profile: PlayerProfileData | null | undefined,
+  gameId: string,
+  expectedProviderId?: string
+): boolean {
+  if (!profile) return false;
+  const expected = (expectedProviderId || getDefaultProviderIdForGame(gameId)).toLowerCase();
+  const actual = (profile.providerId || '').toLowerCase();
+  return actual === expected;
+}
+
+export interface RealWinrateTrendResult {
+  rows: Array<Record<string, string | number | null>>;
+  hasData: boolean;
+  totalSampledMatches: number;
+}
+
+const WEEKDAY_PT = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+
+/**
+ * Computes the Unified Dashboard multi-game winrate trend STRICTLY from real API match
+ * timestamps and win/loss outcomes — zero fabricated offsets or synthetic wave curves.
+ */
+export function computeRealWinrateTrend(
+  matchesByGame: Readonly<Record<string, MatchRecord[]>>,
+  gameIds: readonly string[],
+  range: '7d' | '30d',
+  nowMs: number = Date.now()
+): RealWinrateTrendResult {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const bucketCount = range === '7d' ? 7 : 5;
+  const bucketSpanDays = range === '7d' ? 1 : 6;
+  const windowDays = bucketCount * bucketSpanDays;
+  const startMs = nowMs - windowDays * DAY_MS;
+
+  const buckets: Array<{
+    label: string;
+    startMs: number;
+    endMs: number;
+    stats: Record<string, { wins: number; total: number }>;
+  }> = [];
+
+  for (let i = 0; i < bucketCount; i++) {
+    const bStart = startMs + i * bucketSpanDays * DAY_MS;
+    const bEnd = i === bucketCount - 1 ? nowMs + 60_000 : bStart + bucketSpanDays * DAY_MS;
+    let label: string;
+    if (range === '7d') {
+      const d = new Date(bStart + 12 * 3600 * 1000);
+      label = i === bucketCount - 1 ? 'Hoje' : WEEKDAY_PT[d.getDay()];
+    } else {
+      label = i === bucketCount - 1 ? 'Recente' : `Sem ${i + 1}`;
+    }
+    const stats: Record<string, { wins: number; total: number }> = {};
+    for (const gid of gameIds) {
+      stats[gid] = { wins: 0, total: 0 };
+    }
+    buckets.push({ label, startMs: bStart, endMs: bEnd, stats });
+  }
+
+  let totalSampledMatches = 0;
+  for (const gid of gameIds) {
+    const list = matchesByGame[gid] ?? [];
+    for (const m of list) {
+      const ts = m.timestampMs;
+      if (!Number.isFinite(ts) || ts < startMs || ts > nowMs + 60_000) continue;
+      const idx = Math.min(
+        bucketCount - 1,
+        Math.max(0, Math.floor((ts - startMs) / (bucketSpanDays * DAY_MS)))
+      );
+      buckets[idx].stats[gid].total += 1;
+      if (m.result === 'win') {
+        buckets[idx].stats[gid].wins += 1;
+      }
+      totalSampledMatches += 1;
+    }
+  }
+
+  const rows: Array<Record<string, string | number | null>> = buckets.map((b) => {
+    const row: Record<string, string | number | null> = { periodo: b.label };
+    for (const gid of gameIds) {
+      const s = b.stats[gid];
+      row[gid] = s.total > 0 ? Number(((s.wins / s.total) * 100).toFixed(1)) : null;
+    }
+    return row;
+  });
+
+  return {
+    rows,
+    hasData: totalSampledMatches > 0,
+    totalSampledMatches,
+  };
+}
+
+// =============================================================================
+// REAL LIVE OP.GG REGIONAL LADDER & CHAMPION META PARSERS (ZERO HARDCODED DATA)
+// =============================================================================
+
+export interface OpggLadderRawEntry {
+  rank?: number;
+  summoner?: {
+    game_name?: string;
+    tagline?: string;
+    puuid?: string;
+    profile_image_url?: string;
+    league_stats?: Array<{
+      game_type?: string;
+      tier_info?: {
+        tier?: string;
+        division?: number;
+        lp?: number;
+      };
+      win?: number;
+      lose?: number;
+    }>;
+    most_champions?: {
+      champion_stats?: Array<{
+        id?: number;
+        play?: number;
+        win?: number;
+        lose?: number;
+      }>;
+    };
+  };
+}
+
+const LOL_TIER_TO_PT_LABEL: Record<string, { label: string; badgeLevel: number }> = {
+  CHALLENGER: { label: 'Desafiante', badgeLevel: 10 },
+  GRANDMASTER: { label: 'Grão-Mestre', badgeLevel: 9 },
+  MASTER: { label: 'Mestre', badgeLevel: 8 },
+  DIAMOND: { label: 'Diamante', badgeLevel: 7 },
+  EMERALD: { label: 'Esmeralda', badgeLevel: 6 },
+  PLATINUM: { label: 'Platina', badgeLevel: 5 },
+  GOLD: { label: 'Ouro', badgeLevel: 4 },
+  SILVER: { label: 'Prata', badgeLevel: 3 },
+  BRONZE: { label: 'Bronze', badgeLevel: 2 },
+  IRON: { label: 'Ferro', badgeLevel: 1 },
+};
+
+/**
+ * Normalizes a live OP.GG `/api/{region}/rankings/ladder` JSON payload into Atlas
+ * LeaderboardEntryInfo[] entries with real Challenger/Grandmaster players, real LP,
+ * real W/L winrate, and real top played champions.
+ */
+export function parseOpggLadderPayload(
+  rawPayload: unknown,
+  regionCode: string,
+  heroes: ReadonlyArray<TierEntry>,
+  limit = 30
+): LeaderboardEntryInfo[] {
+  const rows = Array.isArray((rawPayload as { data?: unknown })?.data)
+    ? (rawPayload as { data: OpggLadderRawEntry[] }).data
+    : Array.isArray(rawPayload)
+      ? (rawPayload as OpggLadderRawEntry[])
+      : [];
+
+  if (rows.length === 0) return [];
+
+  const heroByNumericId = new Map<number, TierEntry>();
+  for (const h of heroes) {
+    if (typeof h.numericId === 'number' && h.numericId > 0) {
+      heroByNumericId.set(h.numericId, h);
+    }
+  }
+
+  const normalizedRegion = regionCode.trim().toUpperCase() || 'BR1';
+  const out: LeaderboardEntryInfo[] = [];
+
+  for (let i = 0; i < rows.length && out.length < limit; i++) {
+    const row = rows[i];
+    const summ = row?.summoner;
+    const gameName = String(summ?.game_name || '').trim();
+    if (!gameName) continue;
+    const tagLine = String(summ?.tagline || '').trim();
+    const accountName = tagLine ? `${gameName}#${tagLine}` : gameName;
+
+    const leagueStats = Array.isArray(summ?.league_stats) ? summ!.league_stats! : [];
+    const solo =
+      leagueStats.find((ls) => String(ls.game_type || '').toUpperCase() === 'SOLORANKED') ??
+      leagueStats[0];
+
+    const tierRaw = String(solo?.tier_info?.tier || 'CHALLENGER').toUpperCase();
+    const tierInfo = LOL_TIER_TO_PT_LABEL[tierRaw] ?? { label: 'Desafiante', badgeLevel: 10 };
+    const lp = typeof solo?.tier_info?.lp === 'number' ? solo.tier_info.lp : undefined;
+    const wins = typeof solo?.win === 'number' ? solo.win : 0;
+    const losses = typeof solo?.lose === 'number' ? solo.lose : 0;
+    const totalGames = wins + losses;
+    const winRate =
+      totalGames > 0 ? Number(((wins / totalGames) * 100).toFixed(1)) : undefined;
+
+    const champStats = Array.isArray(summ?.most_champions?.champion_stats)
+      ? summ!.most_champions!.champion_stats!
+      : [];
+    const topChamps = champStats
+      .filter((cs) => typeof cs.id === 'number' && cs.id > 0)
+      .slice(0, 3);
+
+    const topHeroIds: number[] = [];
+    const topHeroNames: string[] = [];
+    const topHeroPortraits: string[] = [];
+    for (const cs of topChamps) {
+      const h = heroByNumericId.get(cs.id!);
+      if (!h) continue;
+      topHeroIds.push(cs.id!);
+      topHeroNames.push(h.name);
+      topHeroPortraits.push(h.portraitUrl || '');
+    }
+
+    out.push({
+      rank: typeof row.rank === 'number' && row.rank > 0 ? row.rank : out.length + 1,
+      accountName,
+      topHeroIds,
+      topHeroNames,
+      topHeroPortraits,
+      badgeLevel: tierInfo.badgeLevel,
+      lpOrRating: lp !== undefined ? `${lp.toLocaleString('pt-BR')} PDL` : undefined,
+      winRate,
+      rankLabel: tierInfo.label,
+      region: normalizedRegion,
+    });
+  }
+
+  return out;
+}
+
+export interface OpggChampMetaItemGroupRaw {
+  ids?: number[];
+  play?: number;
+  win?: number;
+  pick_rate?: number;
+}
+
+export interface OpggChampMetaRuneRaw {
+  id?: number;
+  primary_page_id?: number;
+  primary_rune_ids?: number[];
+  secondary_page_id?: number;
+  secondary_rune_ids?: number[];
+  stat_mod_ids?: number[];
+  play?: number;
+  win?: number;
+  pick_rate?: number;
+}
+
+export interface OpggChampMetaSkillRaw {
+  order?: string[];
+  play?: number;
+  win?: number;
+  pick_rate?: number;
+}
+
+export interface OpggChampMetaCounterRaw {
+  champion_id?: number;
+  play?: number;
+  win?: number;
+}
+
+export interface OpggChampMetaPayloadRaw {
+  data?: {
+    core_items?: OpggChampMetaItemGroupRaw[];
+    boots?: OpggChampMetaItemGroupRaw[];
+    starter_items?: OpggChampMetaItemGroupRaw[];
+    last_items?: OpggChampMetaItemGroupRaw[];
+    runes?: OpggChampMetaRuneRaw[];
+    skills?: OpggChampMetaSkillRaw[];
+    counters?: OpggChampMetaCounterRaw[];
+  };
+}
+
+export interface DdragonRuneTreeRaw {
+  id: number;
+  key: string;
+  icon: string;
+  name: string;
+  slots: Array<{
+    runes: Array<{ id: number; name: string; icon: string; shortDesc?: string; longDesc?: string }>;
+  }>;
+}
+
+const LOL_STAT_SHARD_META: Record<number, { label: string; description: string }> = {
+  5008: {
+    label: '+9 Força Adaptativa',
+    description: 'Concede +5,4 de Dano de Ataque ou +9 de Poder de Habilidade conforme seus itens.',
+  },
+  5005: {
+    label: '+10% Vel. de Ataque',
+    description: 'Aumenta a velocidade de ataque básico para trocas, farm e pressão de rota.',
+  },
+  5007: {
+    label: '+8 Aceleração de Habilidade',
+    description: 'Reduz o tempo de recarga das habilidades ao longo da partida.',
+  },
+  5010: {
+    label: '+2% Vel. de Movimento',
+    description: 'Aumenta a velocidade de deslocamento para rotações e posicionamento.',
+  },
+  5001: {
+    label: '+10–180 Vida Escalável',
+    description: 'Concede vida adicional que escala com o nível do campeão até o nível 18.',
+  },
+  5011: {
+    label: '+65 Vida Fixa',
+    description: 'Amplia a sobrevivência imediata nas trocas dos níveis iniciais.',
+  },
+  5013: {
+    label: '+10% Tenacidade e Resist. Lentidão',
+    description: 'Reduz a duração de controles de grupo e efeitos de lentidão recebidos.',
+  },
+};
+
+const OPGG_POS_LABEL_PT: Record<string, string> = {
+  top: 'Topo',
+  jungle: 'Selva',
+  mid: 'Meio',
+  adc: 'Atirador',
+  support: 'Suporte',
+};
+
+function stripHtmlTagsSimple(raw?: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Parses a live OP.GG `/api/global/champions/ranked/{id}/{position}?tier=emerald_plus`
+ * response into 100% real builds (Maior Winrate & Mais Populares), real rune pages,
+ * real skill upgrade order, and real lane counters — ZERO fabricated presets or hashes.
+ */
+export function parseOpggChampionMetaDetail(
+  rawPayload: OpggChampMetaPayloadRaw | null | undefined,
+  options: {
+    championName: string;
+    position: string;
+    patch: string;
+    itemsById: ReadonlyMap<string, CatalogItem>;
+    allItemsFallback?: Readonly<Record<string, { name: string; iconUrl: string; cost?: number }>>;
+    runeTrees: ReadonlyArray<DdragonRuneTreeRaw>;
+    heroesByNumericId: ReadonlyMap<number, TierEntry>;
+  }
+): {
+  builds: LiveHeroBuildGroup[];
+  counters: Array<{ heroId: string; name: string; portraitUrl?: string; winRate: number; matches: number }>;
+  positionLabel: string;
+} {
+  const d = rawPayload?.data;
+  const positionLabel = OPGG_POS_LABEL_PT[options.position.toLowerCase()] ?? options.position;
+  if (!d) {
+    return { builds: [], counters: [], positionLabel };
+  }
+
+  const runeImgBase = 'https://ddragon.leagueoflegends.com/cdn/img/';
+  const runeTreeById = new Map<number, DdragonRuneTreeRaw>();
+  const runeById = new Map<
+    number,
+    { id: number; name: string; icon: string; shortDesc?: string; longDesc?: string; slotIdx: number }
+  >();
+  for (const tree of options.runeTrees) {
+    runeTreeById.set(tree.id, tree);
+    tree.slots.forEach((slot, slotIdx) => {
+      for (const r of slot.runes || []) {
+        runeById.set(r.id, { ...r, slotIdx });
+      }
+    });
+  }
+
+  const resolveStageItem = (rawId: number) => {
+    const idStr = String(rawId);
+    const catItem = options.itemsById.get(idStr);
+    if (catItem) {
+      return {
+        id: catItem.id,
+        name: catItem.name,
+        cost: catItem.cost,
+        category: catItem.category,
+        iconUrl: catItem.iconUrl,
+      };
+    }
+    const extra = options.allItemsFallback?.[idStr];
+    if (extra) {
+      return {
+        id: idStr,
+        name: extra.name,
+        cost: extra.cost ?? 0,
+        category: 'Item',
+        iconUrl: extra.iconUrl,
+      };
+    }
+    return null;
+  };
+
+  const resolveRunePage = (rawRune?: OpggChampMetaRuneRaw): LiveHeroBuildGroup['runes'] => {
+    if (!rawRune) return undefined;
+    const pTree = rawRune.primary_page_id ? runeTreeById.get(rawRune.primary_page_id) : undefined;
+    const sTree = rawRune.secondary_page_id ? runeTreeById.get(rawRune.secondary_page_id) : undefined;
+    if (!pTree) return undefined;
+
+    const pIds = Array.isArray(rawRune.primary_rune_ids) ? rawRune.primary_rune_ids : [];
+    const keystoneRaw =
+      (pIds[0] ? runeById.get(pIds[0]) : undefined) ??
+      (rawRune.id ? runeById.get(rawRune.id) : undefined);
+
+    const primaryRunes: LiveHeroRuneEntry[] = pIds
+      .slice(1)
+      .map((rid, idx): LiveHeroRuneEntry | null => {
+        const r = runeById.get(rid);
+        if (!r) return null;
+        return {
+          name: r.name,
+          iconUrl: `${runeImgBase}${r.icon}`,
+          description: stripHtmlTagsSimple(r.shortDesc || r.longDesc),
+          slotLabel: `Linha ${idx + 1}`,
+        };
+      })
+      .filter((x): x is LiveHeroRuneEntry => x !== null);
+
+    const sIds = Array.isArray(rawRune.secondary_rune_ids) ? rawRune.secondary_rune_ids : [];
+    const secondaryRunes: LiveHeroRuneEntry[] = sIds
+      .map((rid, idx): LiveHeroRuneEntry | null => {
+        const r = runeById.get(rid);
+        if (!r) return null;
+        return {
+          name: r.name,
+          iconUrl: `${runeImgBase}${r.icon}`,
+          description: stripHtmlTagsSimple(r.shortDesc || r.longDesc),
+          slotLabel: `Secundária ${idx + 1}`,
+        };
+      })
+      .filter((x): x is LiveHeroRuneEntry => x !== null);
+
+    const shardDetails = (Array.isArray(rawRune.stat_mod_ids) ? rawRune.stat_mod_ids : [])
+      .map((sid) => LOL_STAT_SHARD_META[sid])
+      .filter((x): x is { label: string; description: string } => Boolean(x));
+
+    return {
+      primaryTree: pTree.name,
+      primaryIcon: `${runeImgBase}${pTree.icon}`,
+      keystone: keystoneRaw?.name ?? '',
+      keystoneIcon: keystoneRaw?.icon ? `${runeImgBase}${keystoneRaw.icon}` : undefined,
+      keystoneDesc: stripHtmlTagsSimple(keystoneRaw?.shortDesc || keystoneRaw?.longDesc),
+      primaryRunes,
+      secondaryTree: sTree?.name ?? '',
+      secondaryIcon: sTree?.icon ? `${runeImgBase}${sTree.icon}` : undefined,
+      secondaryRunes,
+      shards: shardDetails.map((s) => s.label),
+      shardDetails,
+    };
+  };
+
+  const realRunes = (d.runes ?? []).filter((r) => (r.play ?? 0) > 0);
+  const realSkills = (d.skills ?? []).filter(
+    (s) => Array.isArray(s.order) && s.order.length >= 6 && (s.play ?? 0) > 0
+  );
+  const topSkillOrder = realSkills[0]?.order ?? [];
+
+  const topStarterIds = Array.from(new Set(d.starter_items?.[0]?.ids ?? []));
+  const realBoots = (d.boots ?? []).filter(
+    (b) => Array.isArray(b.ids) && b.ids.length > 0 && (b.play ?? 0) > 0
+  );
+  const realLastItems = (d.last_items ?? []).filter(
+    (l) => Array.isArray(l.ids) && l.ids.length > 0 && (l.play ?? 0) > 0
+  );
+
+  const validCores = (d.core_items ?? []).filter(
+    (c) =>
+      Array.isArray(c.ids) &&
+      c.ids.length > 0 &&
+      typeof c.play === 'number' &&
+      c.play > 0 &&
+      typeof c.win === 'number'
+  );
+
+  const meaningfulSample = validCores.filter((c) => (c.play ?? 0) >= 50);
+  const wrSourcePool = meaningfulSample.length >= 3 ? meaningfulSample : validCores;
+  const byWinrate = [...wrSourcePool]
+    .sort((a, b) => b.win! / b.play! - a.win! / a.play!)
+    .slice(0, 5);
+  const byPopular = [...validCores]
+    .sort((a, b) => (b.play ?? 0) - (a.play ?? 0))
+    .slice(0, 5);
+
+  const buildGroupFromCore = (
+    category: 'winrate' | 'popular',
+    coreRow: OpggChampMetaItemGroupRaw,
+    idx: number
+  ): LiveHeroBuildGroup | null => {
+    const coreIds = coreRow.ids ?? [];
+    const coreResolved = coreIds
+      .map(resolveStageItem)
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    if (coreResolved.length === 0) return null;
+
+    const bootRow = realBoots[idx % Math.max(1, realBoots.length)] ?? realBoots[0];
+    const startIds = [...topStarterIds, ...(bootRow?.ids ?? [])];
+    const startResolved = Array.from(new Set(startIds))
+      .map(resolveStageItem)
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    const coreIdSet = new Set(coreIds.map(String));
+    const lateResolved = realLastItems
+      .map((l) => l.ids?.[0])
+      .filter((id): id is number => typeof id === 'number' && !coreIdSet.has(String(id)))
+      .slice(0, 3)
+      .map(resolveStageItem)
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    const play = coreRow.play ?? 0;
+    const win = coreRow.win ?? 0;
+    const winRate = play > 0 ? Number(((win / play) * 100).toFixed(1)) : 0;
+    const pickPct =
+      typeof coreRow.pick_rate === 'number' && coreRow.pick_rate > 0
+        ? ` · ${(coreRow.pick_rate * 100).toFixed(1)}% de escolha`
+        : '';
+
+    const bootCost = (bootRow?.ids ?? []).reduce(
+      (sum, bid) => sum + (resolveStageItem(bid)?.cost ?? 0),
+      0
+    );
+    const coreCost = coreResolved.reduce((sum, it) => sum + it.cost, 0);
+    const lateFirstCost = lateResolved[0]?.cost ?? 0;
+
+    const definingCoreItems = coreResolved.filter((it) => it.cost > 500);
+    const labelPool = definingCoreItems.length >= 2 ? definingCoreItems : coreResolved;
+    const primaryLabel = labelPool
+      .slice(0, 2)
+      .map((it) => it.name)
+      .join(' + ');
+
+    const runeRow = realRunes[idx % Math.max(1, realRunes.length)] ?? realRunes[0];
+    const skillRow = realSkills[idx % Math.max(1, realSkills.length)] ?? realSkills[0];
+
+    const stages = [
+      startResolved.length > 0 ? { stageName: 'Início & Botas', items: startResolved } : null,
+      { stageName: 'Núcleo (Core)', items: coreResolved },
+      lateResolved.length > 0
+        ? { stageName: 'Fechamento / Situacionais', items: lateResolved }
+        : null,
+    ].filter((st): st is NonNullable<typeof st> => Boolean(st));
+
+    return {
+      id: `lol-live-${category}-${idx}-${coreIds.join('-')}`,
+      category,
+      label: primaryLabel || `${options.championName} Core #${idx + 1}`,
+      author: `${positionLabel} · Esmeralda+ (Patch ${options.patch})`,
+      description: `Sequência ranqueada real em ${play.toLocaleString('pt-BR')} partidas na rota ${positionLabel} (${winRate.toFixed(1)}% WR${pickPct}).`,
+      winRate,
+      matches: play,
+      totalCost: bootCost + coreCost + lateFirstCost,
+      stages,
+      abilityOrder: skillRow?.order ?? topSkillOrder,
+      runes: resolveRunePage(runeRow),
+    };
+  };
+
+  const builds: LiveHeroBuildGroup[] = [
+    ...byWinrate
+      .map((row, idx) => buildGroupFromCore('winrate', row, idx))
+      .filter((x): x is LiveHeroBuildGroup => Boolean(x)),
+    ...byPopular
+      .map((row, idx) => buildGroupFromCore('popular', row, idx))
+      .filter((x): x is LiveHeroBuildGroup => Boolean(x)),
+  ];
+
+  // Real lane counters sorted by LOWEST winrate for this champion against the opponent
+  const rawCounters = (d.counters ?? []).filter(
+    (ct) =>
+      typeof ct.champion_id === 'number' &&
+      typeof ct.play === 'number' &&
+      ct.play > 0 &&
+      typeof ct.win === 'number' &&
+      options.heroesByNumericId.has(ct.champion_id)
+  );
+  const meaningfulCounters = rawCounters.filter((ct) => (ct.play ?? 0) >= 80);
+  const counterPool = meaningfulCounters.length >= 4 ? meaningfulCounters : rawCounters;
+
+  const counters = [...counterPool]
+    .sort((a, b) => a.win! / a.play! - b.win! / b.play!)
+    .slice(0, 6)
+    .map((ct) => {
+      const opp = options.heroesByNumericId.get(ct.champion_id!)!;
+      return {
+        heroId: opp.id,
+        name: opp.name,
+        portraitUrl: opp.portraitUrl,
+        winRate: Number(((ct.win! / ct.play!) * 100).toFixed(1)),
+        matches: ct.play!,
+      };
+    });
+
+  return { builds, counters, positionLabel };
+}
+
+
+
 
 
 

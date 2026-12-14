@@ -5,8 +5,10 @@ export const ALLOWED_EXTERNAL_HOSTS = new Set([
   'api.steampowered.com',
   'steamcommunity.com',
   'api.deadlock-api.com',
+  'assets-bucket.deadlock-api.com',
   'op.gg',
   'lol-api-summoner.op.gg',
+  'lol-api-champion.op.gg',
 ]);
 
 /**
@@ -17,6 +19,9 @@ export const BROWSER_CORS_SAFE_HOSTS = new Set([
   'ddragon.leagueoflegends.com',
   'raw.communitydragon.org',
   'api.deadlock-api.com',
+  'assets-bucket.deadlock-api.com',
+  'lol-api-summoner.op.gg',
+  'lol-api-champion.op.gg',
 ]);
 
 export function isBrowserCorsHost(hostname: string): boolean {

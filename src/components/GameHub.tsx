@@ -123,7 +123,7 @@ export function GameHub({
 
     Promise.all([
       syncLiveGameMetadata(game, activeProvider?.id ?? 'default'),
-      fetchLiveGameCatalog(game.id),
+      fetchLiveGameCatalog(game.id, false, activeProvider?.id),
     ])
       .then(([syncRes, catalogRes]) => {
         if (!cancelled) {
@@ -145,7 +145,7 @@ export function GameHub({
     setSyncing(true);
     Promise.all([
       syncLiveGameMetadata(game, activeProvider?.id ?? 'default'),
-      fetchLiveGameCatalog(game.id, true),
+      fetchLiveGameCatalog(game.id, true, activeProvider?.id),
       ...(onRefreshAccountLive
         ? linkedAccounts.map((acc) => onRefreshAccountLive(acc, true))
         : []),

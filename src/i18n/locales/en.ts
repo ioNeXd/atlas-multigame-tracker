@@ -89,10 +89,10 @@ export const enStrings: TranslationDictionary = {
   'game.syncNow': 'Sync',
   'game.apisLabel': 'APIs',
 
-  // Unified SVG Tactical Board & HUD
-  'map.title': 'Interactive SVG Tactical Board',
-  'map.subtitle': 'Zero-blur vector map · Draw, drag units, aim official ability ranges, and track timers in one HUD.',
-  'map.vectorBadge': 'Crisp SVG Vector',
+  // Unified HD Satellite Tactical Board & HUD
+  'map.title': 'Interactive Tactical Board',
+  'map.subtitle': 'Official 2K HD satellite map with sharp zoom · Draw, drag units, and aim real-scale abilities in one HUD.',
+  'map.vectorBadge': 'HD 2K Satellite',
   'map.tool.select': 'Move / Aim',
   'map.tool.pan': 'Pan Map',
   'map.tool.pen': 'Draw',

@@ -643,8 +643,8 @@ export interface MatchRecord {
   resourcePerMin: number;
   damagePerMin: number;
   isLiveApiMatch?: boolean;
-  /** Official numeric match ID (e.g. Deadlock match_id) for lazy full-scoreboard expansion */
-  rawMatchId?: number;
+  /** Official match ID (Deadlock numeric match_id or LoL OP.GG game ID) for lazy full-scoreboard hydration */
+  rawMatchId?: number | string;
   /** Indicates whether full multi-player scoreboard & items have already been loaded for this match */
   detailsLoaded?: boolean;
   damageComposition: {
@@ -883,6 +883,10 @@ export interface PlayerProfileData {
   lpOrRating: string;
   sourceMode: 'live-api' | 'linked-account';
   sourceLabel: string;
+  /** Exact API provider ID chosen by the user that produced this profile snapshot */
+  providerId?: string;
+  /** ISO timestamp when this profile snapshot was fetched from the chosen API */
+  syncedAt?: string;
   totalMatches: number;
   wins: number;
   losses: number;
@@ -903,6 +907,10 @@ export interface PlayerProfileData {
   matches: MatchRecord[];
   frequentMates?: PlayerRelationStat[];
   frequentEnemies?: PlayerRelationStat[];
+  /** Optional provider PUUID (LoL) for fast cursor-based match pagination */
+  puuid?: string;
+  /** Optional cursor (e.g. OP.GG v3 ended_at ISO timestamp) to load older match history pages in real time */
+  nextMatchCursor?: string;
   noPublicMatchHistoryNote?: string;
 }
 

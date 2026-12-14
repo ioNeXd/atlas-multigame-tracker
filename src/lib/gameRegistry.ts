@@ -5,6 +5,7 @@ import type {
   LiveHeroDetail,
   LiveSyncResult,
   MatchParticipant,
+  MatchRecord,
   PlayerProfileData,
   PlayerSearchHit,
 } from './types';
@@ -61,15 +62,15 @@ const LOL_ADAPTER: GameAdapter = {
   apiProviders: [
     {
       id: 'riot_ddragon',
-      name: 'Riot Data Dragon Oficial',
+      name: 'Riot Data Dragon + OP.GG (Esmeralda+)',
       shortName: 'Data Dragon',
-      endpointLabel: 'ddragon.leagueoflegends.com',
+      endpointLabel: 'ddragon.leagueoflegends.com + lol-api-champion.op.gg (emerald_plus)',
       isOfficial: true,
       openAccess: true,
       coverageScore: 96,
       freshnessScore: 98,
       latencyMs: 62,
-      perspectiveSummary: 'Dados públicos oficiais da Riot Games (sem API key): patches, campeões, ícones de itens e splash arts.',
+      perspectiveSummary: 'Catálogo oficial Riot Data Dragon combinado às taxas ranqueadas globais Esmeralda+ ao vivo via OP.GG API.',
       metricLens: 'official-raw',
       winrateOffset: 0,
       pickrateMultiplier: 1.0,
@@ -77,35 +78,35 @@ const LOL_ADAPTER: GameAdapter = {
     },
     {
       id: 'community_dragon',
-      name: 'CommunityDragon (CDragon Raw)',
+      name: 'CommunityDragon + OP.GG (Platina+)',
       shortName: 'CommunityDragon',
-      endpointLabel: 'raw.communitydragon.org/latest',
+      endpointLabel: 'raw.communitydragon.org + lol-api-champion.op.gg (platinum_plus)',
       isOfficial: false,
       openAccess: true,
       coverageScore: 92,
       freshnessScore: 95,
       latencyMs: 108,
-      perspectiveSummary: 'Extração aberta dos arquivos do cliente com coeficientes granulares e ponderação por maestria.',
+      perspectiveSummary: 'Ativos CommunityDragon combinados ao recorte ranqueado real Platina+ ao vivo via OP.GG API.',
       metricLens: 'community-weighted',
-      winrateOffset: 0.7,
-      pickrateMultiplier: 0.94,
-      kdaMultiplier: 1.04,
+      winrateOffset: 0,
+      pickrateMultiplier: 1.0,
+      kdaMultiplier: 1.0,
     },
     {
       id: 'meta_index',
-      name: 'High-Elo Meta Index (Mestre+)',
+      name: 'High-Elo Meta (OP.GG Mestre+)',
       shortName: 'High-Elo Meta',
-      endpointLabel: 'Recorte Mestre+ KR/EUW/BR',
+      endpointLabel: 'lol-api-champion.op.gg (master_plus)',
       isOfficial: false,
       openAccess: true,
       coverageScore: 84,
       freshnessScore: 90,
       latencyMs: 140,
-      perspectiveSummary: 'Perspectiva competitiva focada em Mestre+ destacando prioridade de draft e skilling.',
+      perspectiveSummary: 'Dados ranqueados reais ao vivo do recorte Mestre+ (Master+) direto da OP.GG Champion API.',
       metricLens: 'high-elo-meta',
-      winrateOffset: -0.6,
-      pickrateMultiplier: 1.18,
-      kdaMultiplier: 1.09,
+      winrateOffset: 0,
+      pickrateMultiplier: 1.0,
+      kdaMultiplier: 1.0,
     },
   ],
   tierList: [
@@ -673,7 +674,7 @@ const DEADLOCK_ADAPTER: GameAdapter = {
   apiProviders: [
     {
       id: 'deadlock_api',
-      name: 'Deadlock API Oficial (Estatísticas & Assets)',
+      name: 'Deadlock API Oficial (Global)',
       shortName: 'Deadlock API',
       endpointLabel: 'api.deadlock-api.com/v1',
       isOfficial: true,
@@ -681,7 +682,7 @@ const DEADLOCK_ADAPTER: GameAdapter = {
       coverageScore: 98,
       freshnessScore: 99,
       latencyMs: 68,
-      perspectiveSummary: 'Dados ao vivo (sem API key): todos os 44 heróis, 173 itens, partidas reais 6v6, counters, sinergias, mapa Midtown e 20 patches.',
+      perspectiveSummary: 'Telemetria global ao vivo da Deadlock API: todos os heróis, itens, partidas 6v6, counters, sinergias e mapa Midtown.',
       metricLens: 'official-raw',
       winrateOffset: 0,
       pickrateMultiplier: 1.0,
@@ -689,35 +690,35 @@ const DEADLOCK_ADAPTER: GameAdapter = {
     },
     {
       id: 'steam_valve',
-      name: 'Valve Steam API (App 1422450)',
+      name: 'Deadlock Competitivo (Badge 60+ · Valve)',
       shortName: 'Steam Valve',
-      endpointLabel: 'api.steampowered.com · App 1422450',
+      endpointLabel: 'api.deadlock-api.com (min_average_badge=60) + Steam',
       isOfficial: true,
       openAccess: true,
       coverageScore: 91,
       freshnessScore: 96,
       latencyMs: 74,
-      perspectiveSummary: 'Feed oficial público da Valve (sem API key): notícias oficiais de patch, mídia original do jogo e telemetria base.',
+      perspectiveSummary: 'Recorte real de partidas intermediárias/competitivas (Badge 60+) combinado ao feed oficial Valve Steam.',
       metricLens: 'community-weighted',
-      winrateOffset: 0.4,
-      pickrateMultiplier: 0.96,
-      kdaMultiplier: 1.03,
+      winrateOffset: 0,
+      pickrateMultiplier: 1.0,
+      kdaMultiplier: 1.0,
     },
     {
       id: 'eternus_meta',
-      name: 'Eternus / Phantom Meta Lens',
+      name: 'Eternus / Phantom Meta (Badge 90+)',
       shortName: 'Eternus Meta',
-      endpointLabel: 'Recorte Alto Elo · api.deadlock-api.com',
+      endpointLabel: 'api.deadlock-api.com (min_average_badge=90)',
       isOfficial: false,
       openAccess: true,
       coverageScore: 86,
       freshnessScore: 92,
       latencyMs: 112,
-      perspectiveSummary: 'Recorte de partidas Phantom+ e Eternus destacando controle da Urna de Almas e Mid Boss.',
+      perspectiveSummary: 'Estatísticas reais ao vivo filtradas diretamente na Deadlock API para lobbies Phantom e Eternus (Badge 90+).',
       metricLens: 'high-elo-meta',
-      winrateOffset: -0.7,
-      pickrateMultiplier: 1.14,
-      kdaMultiplier: 1.1,
+      winrateOffset: 0,
+      pickrateMultiplier: 1.0,
+      kdaMultiplier: 1.0,
     },
   ],
   tierList: [
@@ -1177,21 +1178,30 @@ const heroDetailClientCache = new Map<string, { expiresAt: number; value: LiveHe
 
 export async function fetchLiveGameCatalog(
   gameId: string,
-  forceRefresh = false
+  forceRefresh = false,
+  providerId?: string
 ): Promise<LiveGameCatalog | null> {
+  const effectiveProvider =
+    providerId || (gameId === 'lol' ? 'riot_ddragon' : 'deadlock_api');
+  const cacheKey = `${gameId}:${effectiveProvider}`;
   const now = Date.now();
   if (!forceRefresh) {
-    const cached = catalogClientCache.get(gameId);
+    const cached = catalogClientCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
       return cached.value;
     }
   }
 
+  const qs = new URLSearchParams();
+  if (forceRefresh) qs.set('refresh', '1');
+  if (effectiveProvider) qs.set('provider', effectiveProvider);
+  const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
+
   const backendData = await fetchBackendJson<LiveGameCatalog>(
-    `/api/games/${encodeURIComponent(gameId)}/catalog${forceRefresh ? '?refresh=1' : ''}`
+    `/api/games/${encodeURIComponent(gameId)}/catalog${querySuffix}`
   );
   if (backendData) {
-    catalogClientCache.set(gameId, {
+    catalogClientCache.set(cacheKey, {
       expiresAt: now + 5 * 60 * 1000,
       value: backendData,
     });
@@ -1202,12 +1212,12 @@ export async function fetchLiveGameCatalog(
     const engine = await loadStaticEngine();
     const staticData =
       gameId === 'lol'
-        ? await engine.getLolCatalog(forceRefresh)
+        ? await engine.getLolCatalog(forceRefresh, effectiveProvider)
         : gameId === 'deadlock'
-          ? await engine.getDeadlockCatalog(forceRefresh)
+          ? await engine.getDeadlockCatalog(forceRefresh, effectiveProvider)
           : null;
     if (staticData) {
-      catalogClientCache.set(gameId, {
+      catalogClientCache.set(cacheKey, {
         expiresAt: now + 5 * 60 * 1000,
         value: staticData,
       });
@@ -1301,12 +1311,21 @@ export async function searchGamePlayers(
 export async function fetchGamePlayerProfile(
   gameId: string,
   playerId: string,
-  meta?: { name?: string; avatar?: string; region?: string; forceRefresh?: boolean }
+  meta?: {
+    name?: string;
+    avatar?: string;
+    region?: string;
+    provider?: string;
+    forceRefresh?: boolean;
+  }
 ): Promise<PlayerProfileData | null> {
+  const effectiveProvider =
+    meta?.provider || (gameId === 'lol' ? 'riot_ddragon' : 'deadlock_api');
   const qs = new URLSearchParams();
   if (meta?.name) qs.set('name', meta.name);
   if (meta?.avatar) qs.set('avatar', meta.avatar);
   if (meta?.region && meta.region.toLowerCase() !== 'auto') qs.set('region', meta.region);
+  if (effectiveProvider) qs.set('provider', effectiveProvider);
   if (meta?.forceRefresh) qs.set('refresh', '1');
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
 
@@ -1328,16 +1347,71 @@ export async function fetchGamePlayerProfile(
     if (gameId === 'lol') {
       return await engine.getLolPlayerProfile(playerId, {
         region: meta?.region,
+        provider: effectiveProvider,
         forceRefresh: meta?.forceRefresh,
       });
     }
     if (gameId === 'deadlock') {
-      return await engine.getDeadlockPlayerProfile(playerId, meta);
+      return await engine.getDeadlockPlayerProfile(playerId, {
+        ...meta,
+        provider: effectiveProvider,
+      });
     }
   } catch {
     // Graceful fallback
   }
   return null;
+}
+
+export interface LolMatchesPageResponse {
+  matches: MatchRecord[];
+  nextCursor?: string;
+  hasMore: boolean;
+  providerId: string;
+  syncedAt: string;
+}
+
+export async function fetchLolPlayerMatchesPage(
+  riotId: string,
+  opts?: {
+    region?: string;
+    provider?: string;
+    puuid?: string;
+    endedAt?: string;
+    limit?: number;
+    forceRefresh?: boolean;
+  }
+): Promise<LolMatchesPageResponse | null> {
+  const effectiveProvider = opts?.provider || 'riot_ddragon';
+  const qs = new URLSearchParams();
+  if (opts?.region && opts.region.toLowerCase() !== 'auto') qs.set('region', opts.region);
+  if (effectiveProvider) qs.set('provider', effectiveProvider);
+  if (opts?.puuid) qs.set('puuid', opts.puuid);
+  if (opts?.endedAt) qs.set('endedAt', opts.endedAt);
+  if (opts?.limit) qs.set('limit', String(opts.limit));
+  if (opts?.forceRefresh) qs.set('refresh', '1');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+
+  const backendData = await fetchBackendJson<LolMatchesPageResponse>(
+    `/api/games/lol/player/${encodeURIComponent(riotId)}/matches${suffix}`
+  );
+  if (backendData) {
+    return backendData;
+  }
+
+  if (backendState === 'available') {
+    return null;
+  }
+
+  try {
+    const engine = await loadStaticEngine();
+    return await engine.getLolPlayerMatchesPage(riotId, {
+      ...opts,
+      provider: effectiveProvider,
+    });
+  } catch {
+    return null;
+  }
 }
 
 export interface DeadlockMatchDetailResponse {
@@ -1373,6 +1447,41 @@ export async function fetchDeadlockMatchDetails(
     return await engine.getDeadlockMatchDetails(matchId, accountId);
   } catch {
     return null;
+  }
+}
+
+export async function fetchDeadlockMatchesBatch(
+  matchIds: Array<number | string>,
+  accountId?: string
+): Promise<Record<string, DeadlockMatchDetailResponse>> {
+  const cleanIds = Array.from(
+    new Set(
+      matchIds
+        .map((id) => String(id).replace(/[^\d]/g, ''))
+        .filter((id) => id.length > 0)
+    )
+  ).slice(0, 6);
+  if (cleanIds.length === 0) return {};
+
+  const qs = new URLSearchParams({ ids: cleanIds.join(',') });
+  if (accountId) qs.set('accountId', accountId);
+
+  const backendData = await fetchBackendJson<{
+    matches?: Record<string, DeadlockMatchDetailResponse>;
+  }>(`/api/games/deadlock/matches-batch?${qs.toString()}`);
+  if (backendData?.matches) {
+    return backendData.matches;
+  }
+
+  if (backendState === 'available') {
+    return {};
+  }
+
+  try {
+    const engine = await loadStaticEngine();
+    return await engine.getDeadlockMatchesBatch(cleanIds, accountId);
+  } catch {
+    return {};
   }
 }
 
