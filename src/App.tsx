@@ -93,11 +93,29 @@ export default function App() {
   const [profile, setProfile] = useState<CookieProfile>(() => loadPersistedProfile());
   const [route, setRoute] = useState<ActiveRoute>({ type: 'hub' });
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [accountModalMounted, setAccountModalMounted] = useState(false);
   const [translationModalOpen, setTranslationModalOpen] = useState(false);
+  const [translationModalMounted, setTranslationModalMounted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
   const [desktopSidebarWidth, setDesktopSidebarWidth] = useState(256);
   const [isSyncingProfileApi, setIsSyncingProfileApi] = useState(false);
+
+  const handleOpenAccountModal = useCallback(() => {
+    setAccountModalMounted(true);
+    setAccountModalOpen(true);
+  }, []);
+  const handleCloseAccountModal = useCallback(() => setAccountModalOpen(false), []);
+  const handleOpenTranslationModal = useCallback(() => {
+    setTranslationModalMounted(true);
+    setTranslationModalOpen(true);
+  }, []);
+  const handleCloseTranslationModal = useCallback(() => setTranslationModalOpen(false), []);
+  const handleCloseMobileMenu = useCallback(() => setMobileMenuOpen(false), []);
+  const handleToggleDesktopCollapse = useCallback(
+    () => setDesktopSidebarCollapsed((prev) => !prev),
+    []
+  );
   const [pendingInspectPlayer, setPendingInspectPlayer] = useState<{
     gameId: string;
     id: string;
@@ -214,6 +232,32 @@ export default function App() {
     if (route.type !== 'game') return null;
     return games.find((g) => g.id === route.gameId) ?? games[0] ?? null;
   }, [route, games]);
+
+  const activeGameAccounts = useMemo(() => {
+    if (!activeGame) return [];
+    return activeAccounts.filter((a) => a.gameId === activeGame.id);
+  }, [activeAccounts, activeGame]);
+
+  const handleSelectGame = useCallback((gameId: string) => {
+    setPendingInspectPlayer(null);
+    setRoute({ type: 'game', gameId });
+  }, []);
+
+  const handleInspectPlayerFromHub = useCallback((gameId: string, hit: PlayerSearchHit) => {
+    setPendingInspectPlayer({
+      gameId,
+      id: hit.id,
+      name: hit.displayName,
+      region: hit.region,
+      avatarUrl: hit.avatarUrl,
+      ts: Date.now(),
+    });
+    setRoute({ type: 'game', gameId });
+  }, []);
+
+  const handleOpenDashboard = useCallback(() => {
+    setRoute({ type: 'dashboard' });
+  }, []);
 
   // Dynamically transform the ENTIRE interface palette (canvas, surfaces, borders, accents) per active game
   useEffect(() => {
@@ -335,7 +379,7 @@ export default function App() {
     });
   };
 
-  const handleAddAccount = (account: LinkedAccount) => {
+  const handleAddAccount = useCallback((account: LinkedAccount) => {
     setProfile((prev) => {
       const norm = normalizeCookieProfile(prev);
       const existingProfiles = norm.profiles ?? [];
@@ -371,9 +415,9 @@ export default function App() {
         profiles: nextProfiles,
       });
     });
-  };
+  }, []);
 
-  const handleRemoveAccount = (accountId: string) => {
+  const handleRemoveAccount = useCallback((accountId: string) => {
     setProfile((prev) => {
       const norm = normalizeCookieProfile(prev);
       const targetId = norm.activeProfileId;
@@ -387,7 +431,7 @@ export default function App() {
         profiles: nextProfiles,
       });
     });
-  };
+  }, []);
 
   const handleChangePreferredApi = useCallback((gameId: string, providerId: string) => {
     setProfile((prev) =>
@@ -817,7 +861,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setRoute({ type: 'hub' })}
-              aria-label="Atlas — Hub"
+              title="Atlas — Hub"
               className="whitespace-nowrap shrink-0 hover:opacity-90 transition-opacity"
             >
               <AtlasLogo size="sm" />
@@ -868,15 +912,14 @@ export default function App() {
                     type="button"
                     aria-pressed={active}
                     title={`${loc.nativeName} (${loc.code})`}
-                    aria-label={`Switch language to ${loc.nativeName}`}
                     onClick={() => {
                       setPreviewCustomDraft(false);
                       setLocaleCode(loc.code);
                     }}
-                    className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-medium transition-all duration-150 ${
                       active
                         ? 'bg-[var(--game-accent-soft)] text-slate-900 dark:text-white font-semibold'
-                        : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white opacity-75 hover:opacity-100'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white hover:bg-slate-500/10'
                     }`}
                   >
                     <LanguageFlag flagCode={loc.flagCode} className="h-3.5 w-5" />
@@ -887,10 +930,10 @@ export default function App() {
               <button
                 type="button"
                 onMouseEnter={() => void loadTranslationModal()}
-                onClick={() => setTranslationModalOpen(true)}
+                onClick={handleOpenTranslationModal}
                 title={t('translations.title')}
                 aria-label={t('nav.translations')}
-                className="inline-flex items-center justify-center p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-500/10 transition-colors border-l border-[var(--theme-border)] ml-0.5 pl-2"
+                className="inline-flex items-center justify-center p-1.5 rounded-md text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white hover:bg-slate-500/10 transition-colors border-l border-[var(--theme-border)] ml-0.5 pl-2"
               >
                 <Globe2 className="h-3.5 w-3.5" />
               </button>
@@ -899,8 +942,8 @@ export default function App() {
             <button
               type="button"
               onMouseEnter={() => void loadAccountModal()}
-              onClick={() => setAccountModalOpen(true)}
-              className="px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              onClick={handleOpenAccountModal}
+              className="px-4 py-2 rounded-lg text-xs font-semibold transition-all duration-150 hover:opacity-95 active:scale-[0.98] whitespace-nowrap shrink-0"
               style={{
                 backgroundColor: 'var(--game-accent)',
                 color: 'var(--game-accent-fg)',
@@ -924,89 +967,78 @@ export default function App() {
           onSelectProfile={handleSelectProfile}
           themeMode={normalizedProfile.themeMode}
           onToggleThemeMode={handleToggleThemeMode}
-          onOpenAccountModal={() => setAccountModalOpen(true)}
-          onOpenTranslationModal={() => setTranslationModalOpen(true)}
+          onOpenAccountModal={handleOpenAccountModal}
+          onOpenTranslationModal={handleOpenTranslationModal}
           mobileOpen={mobileMenuOpen}
-          onCloseMobile={() => setMobileMenuOpen(false)}
+          onCloseMobile={handleCloseMobileMenu}
           desktopCollapsed={desktopSidebarCollapsed}
-          onToggleDesktopCollapse={() => setDesktopSidebarCollapsed((prev) => !prev)}
+          onToggleDesktopCollapse={handleToggleDesktopCollapse}
           desktopWidth={desktopSidebarWidth}
           onResizeDesktopWidth={setDesktopSidebarWidth}
         />
 
         <main className="flex-1 min-w-0 px-4 sm:px-6 lg:px-8 py-6 lg:py-8">
-          {route.type === 'hub' && (
-            <AtlasHub
-              games={games}
-              accounts={activeAccounts}
-              livePlayerProfiles={livePlayerProfiles}
-              onSelectGame={(gameId) => {
-                setPendingInspectPlayer(null);
-                setRoute({ type: 'game', gameId });
-              }}
-              onInspectPlayer={(gameId: string, hit: PlayerSearchHit) => {
-                setPendingInspectPlayer({
-                  gameId,
-                  id: hit.id,
-                  name: hit.displayName,
-                  region: hit.region,
-                  avatarUrl: hit.avatarUrl,
-                  ts: Date.now(),
-                });
-                setRoute({ type: 'game', gameId });
-              }}
-              onOpenUnifiedDashboard={() => setRoute({ type: 'dashboard' })}
-              onOpenAccountModal={() => setAccountModalOpen(true)}
-            />
-          )}
-
-          {route.type === 'dashboard' && (
-            <Suspense fallback={<RouteLoadingFallback />}>
-              <CentralDashboard
+          <div
+            key={route.type === 'game' ? `game:${route.gameId}` : route.type}
+            className="animate-tab-panel-in"
+          >
+            {route.type === 'hub' && (
+              <AtlasHub
                 games={games}
                 accounts={activeAccounts}
-                profiles={profiles}
-                activeProfile={activeProfile}
-                onSelectProfile={handleSelectProfile}
-                liveCatalogs={liveCatalogs}
                 livePlayerProfiles={livePlayerProfiles}
-                syncingAccountIds={syncingAccountIds}
-                preferredApis={normalizedProfile.preferredApis}
-                onRefreshAccounts={handleFinishAndSyncAccounts}
-                themeMode={normalizedProfile.themeMode}
-                onSelectGame={(gameId) => {
-                  setPendingInspectPlayer(null);
-                  setRoute({ type: 'game', gameId });
-                }}
-                onOpenAccountModal={() => setAccountModalOpen(true)}
+                onSelectGame={handleSelectGame}
+                onInspectPlayer={handleInspectPlayerFromHub}
+                onOpenUnifiedDashboard={handleOpenDashboard}
+                onOpenAccountModal={handleOpenAccountModal}
               />
-            </Suspense>
-          )}
+            )}
 
-          {route.type === 'game' && activeGame && (
-            <Suspense fallback={<RouteLoadingFallback />}>
-              <GameHub
-                game={activeGame}
-                initialCatalog={liveCatalogs[activeGame.id] ?? null}
-                preferredApiId={normalizedProfile.preferredApis[activeGame.id]}
-                onChangePreferredApi={handleChangePreferredApi}
-                linkedAccounts={activeAccounts.filter((a) => a.gameId === activeGame.id)}
-                livePlayerProfiles={livePlayerProfiles}
-                syncingAccountIds={syncingAccountIds}
-                accountSyncErrors={accountSyncErrors}
-                onRefreshAccountLive={syncSingleAccountLive}
-                onCacheLiveProfile={handleCacheLiveProfile}
-                themeMode={normalizedProfile.themeMode}
-                initialInspectTarget={
-                  pendingInspectPlayer && pendingInspectPlayer.gameId === activeGame.id
-                    ? pendingInspectPlayer
-                    : null
-                }
-                onOpenAccountModal={() => setAccountModalOpen(true)}
-                onAddAccount={handleAddAccount}
-              />
-            </Suspense>
-          )}
+            {route.type === 'dashboard' && (
+              <Suspense fallback={<RouteLoadingFallback />}>
+                <CentralDashboard
+                  games={games}
+                  accounts={activeAccounts}
+                  profiles={profiles}
+                  activeProfile={activeProfile}
+                  onSelectProfile={handleSelectProfile}
+                  liveCatalogs={liveCatalogs}
+                  livePlayerProfiles={livePlayerProfiles}
+                  syncingAccountIds={syncingAccountIds}
+                  preferredApis={normalizedProfile.preferredApis}
+                  onRefreshAccounts={handleFinishAndSyncAccounts}
+                  themeMode={normalizedProfile.themeMode}
+                  onSelectGame={handleSelectGame}
+                  onOpenAccountModal={handleOpenAccountModal}
+                />
+              </Suspense>
+            )}
+
+            {route.type === 'game' && activeGame && (
+              <Suspense fallback={<RouteLoadingFallback />}>
+                <GameHub
+                  game={activeGame}
+                  initialCatalog={liveCatalogs[activeGame.id] ?? null}
+                  preferredApiId={normalizedProfile.preferredApis[activeGame.id]}
+                  onChangePreferredApi={handleChangePreferredApi}
+                  linkedAccounts={activeGameAccounts}
+                  livePlayerProfiles={livePlayerProfiles}
+                  syncingAccountIds={syncingAccountIds}
+                  accountSyncErrors={accountSyncErrors}
+                  onRefreshAccountLive={syncSingleAccountLive}
+                  onCacheLiveProfile={handleCacheLiveProfile}
+                  themeMode={normalizedProfile.themeMode}
+                  initialInspectTarget={
+                    pendingInspectPlayer && pendingInspectPlayer.gameId === activeGame.id
+                      ? pendingInspectPlayer
+                      : null
+                  }
+                  onOpenAccountModal={handleOpenAccountModal}
+                  onAddAccount={handleAddAccount}
+                />
+              </Suspense>
+            )}
+          </div>
         </main>
       </div>
 
@@ -1020,14 +1052,14 @@ export default function App() {
           <div className="flex items-center gap-4">
             <button
               type="button"
-              onClick={() => setTranslationModalOpen(true)}
+              onClick={handleOpenTranslationModal}
               className="hover:text-slate-900 dark:hover:text-slate-200 transition-colors"
             >
               {t('nav.translations')}
             </button>
             <button
               type="button"
-              onClick={() => setAccountModalOpen(true)}
+              onClick={handleOpenAccountModal}
               className="hover:text-slate-900 dark:hover:text-slate-200 transition-colors"
             >
               {t('nav.footerSync')}
@@ -1036,20 +1068,20 @@ export default function App() {
         </div>
       </footer>
 
-      {translationModalOpen && (
+      {translationModalMounted && (
         <Suspense fallback={null}>
           <TranslationPanelModal
             open={translationModalOpen}
-            onClose={() => setTranslationModalOpen(false)}
+            onClose={handleCloseTranslationModal}
           />
         </Suspense>
       )}
 
-      {accountModalOpen && (
+      {accountModalMounted && (
         <Suspense fallback={null}>
           <AccountModal
             open={accountModalOpen}
-            onClose={() => setAccountModalOpen(false)}
+            onClose={handleCloseAccountModal}
             onFinishAndSync={handleFinishAndSyncAccounts}
             isSyncingApi={isSyncingProfileApi}
             profile={normalizedProfile}

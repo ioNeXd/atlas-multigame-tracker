@@ -1011,7 +1011,18 @@ export function steamAccountIdToProfileUrl(identifierOrUrl?: string): string | n
  */
 export function normalizeDeadlockAccountId(input?: string): string | null {
   if (!input) return null;
-  const clean = input.trim().replace(/^steam:/i, '').trim();
+  let clean = input.trim();
+  // Extract 17-digit Steam64 from Steam Community profile URLs
+  const profileUrlMatch = clean.match(/steamcommunity\.com\/profiles\/(\d{17})/i);
+  if (profileUrlMatch?.[1]) {
+    clean = profileUrlMatch[1];
+  }
+  // Extract Steam3 account_id from bracket notation [U:1:795611887]
+  const steam3BracketMatch = clean.match(/^\[U:1:(\d{1,12})\]$/i);
+  if (steam3BracketMatch?.[1]) {
+    return steam3BracketMatch[1];
+  }
+  clean = clean.replace(/^steam:/i, '').trim();
   if (/^\d{17}$/.test(clean)) {
     try {
       const diff = BigInt(clean) - STEAM64_OFFSET;
@@ -4224,6 +4235,24 @@ export function getDefaultProviderIdForGame(gameId: string): string {
 }
 
 /**
+ * Canonicalizes legacy hyphenated or mixed-case API provider IDs (e.g. "deadlock-api" -> "deadlock_api",
+ * "riot-ddragon" -> "riot_ddragon") so cookies, URL params, GameHub, and PlayerProfileView always agree.
+ */
+export function normalizeProviderId(
+  providerId: string | null | undefined,
+  gameId?: string
+): string {
+  const raw = String(providerId || '')
+    .trim()
+    .toLowerCase()
+    .replace(/-/g, '_');
+  if (!raw || raw === 'default') {
+    return gameId ? getDefaultProviderIdForGame(gameId) : 'default';
+  }
+  return raw;
+}
+
+/**
  * Builds a deterministic cache key combining game, player identifier, and chosen API provider
  * so switching API providers immediately isolates and re-fetches profile telemetry.
  */
@@ -4232,8 +4261,8 @@ export function getProfileSyncCacheKey(
   identifier: string,
   providerId?: string
 ): string {
-  const effectiveProvider = providerId || getDefaultProviderIdForGame(gameId);
-  return `${gameId.trim().toLowerCase()}:${identifier.trim().toLowerCase()}:${effectiveProvider.trim().toLowerCase()}`;
+  const effectiveProvider = normalizeProviderId(providerId, gameId);
+  return `${gameId.trim().toLowerCase()}:${identifier.trim().toLowerCase()}:${effectiveProvider}`;
 }
 
 /**
@@ -4245,9 +4274,37 @@ export function isProfileSyncedWithProvider(
   expectedProviderId?: string
 ): boolean {
   if (!profile) return false;
-  const expected = (expectedProviderId || getDefaultProviderIdForGame(gameId)).toLowerCase();
-  const actual = (profile.providerId || '').toLowerCase();
-  return actual === expected;
+  const expected = normalizeProviderId(expectedProviderId, gameId);
+  const actual = normalizeProviderId(profile.providerId, gameId);
+  return Boolean(profile.providerId) && actual === expected;
+}
+
+/**
+ * Guard ensuring static-mode API caches never persist empty/failed Deadlock asset bundles.
+ */
+export function shouldCacheDeadlockCatalog(heroesCount: number, itemsCount: number): boolean {
+  return heroesCount > 0 && itemsCount > 0;
+}
+
+/**
+ * Splits a match's participants into teamA/teamB and computes maxDamage in a single O(n) pass.
+ */
+export function partitionMatchParticipants(participants: MatchParticipant[]): {
+  teamA: MatchParticipant[];
+  teamB: MatchParticipant[];
+  maxDamage: number;
+} {
+  const teamA: MatchParticipant[] = [];
+  const teamB: MatchParticipant[] = [];
+  let maxDamage = 1;
+  for (const p of participants) {
+    if (p.team === 'teamA') teamA.push(p);
+    else teamB.push(p);
+    if (p.damageToHeroes > maxDamage) {
+      maxDamage = p.damageToHeroes;
+    }
+  }
+  return { teamA, teamB, maxDamage };
 }
 
 export interface RealWinrateTrendResult {

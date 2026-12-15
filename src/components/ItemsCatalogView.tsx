@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { memo, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   Clock,
   Coins,
@@ -81,7 +81,7 @@ const DEADLOCK_TIERS: Array<{ tier: 1 | 2 | 3 | 4; label: string; souls: string 
 
 
 
-export function ItemsCatalogView({
+export const ItemsCatalogView = memo(function ItemsCatalogView({
   game,
   liveCatalog,
   ddragonVersion,
@@ -1591,4 +1591,4 @@ export function ItemsCatalogView({
       )}
     </div>
   );
-}
+});

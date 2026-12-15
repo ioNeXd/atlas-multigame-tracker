@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Compass,
@@ -42,7 +42,7 @@ interface HubPlayerSearchEntry {
   hit: PlayerSearchHit;
 }
 
-export function AtlasHub({
+export const AtlasHub = memo(function AtlasHub({
   games,
   accounts,
   livePlayerProfiles,
@@ -476,7 +476,7 @@ export function AtlasHub({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-stretch">
-          {games.map((game) => {
+          {games.map((game, idx) => {
             const gameAccounts = accounts.filter((a) => a.gameId === game.id);
             const primaryAcc = gameAccounts[0];
             return (
@@ -489,7 +489,11 @@ export function AtlasHub({
                   <img
                     src={game.cardBannerPath}
                     alt={`Arte oficial de ${game.name}`}
-                    loading="lazy"
+                    width={616}
+                    height={353}
+                    loading={idx < 2 ? 'eager' : 'lazy'}
+                    decoding="async"
+                    fetchPriority={idx === 0 ? 'high' : 'auto'}
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-cover object-center group-hover:scale-[1.03] transition-transform duration-500"
                   />
@@ -665,4 +669,4 @@ export function AtlasHub({
       </section>
     </div>
   );
-}
+});

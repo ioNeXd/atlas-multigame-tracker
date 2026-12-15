@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   ChevronDown,
@@ -40,7 +40,7 @@ function getFallbackOfficialPatchUrl(gameId: string): string {
   return 'https://store.steampowered.com/news/app/1422450';
 }
 
-export function PatchNotesView({ game, liveCatalog, liveSync }: PatchNotesViewProps) {
+export const PatchNotesView = memo(function PatchNotesView({ game, liveCatalog, liveSync }: PatchNotesViewProps) {
   const [patchPage, setPatchPage] = useState(1);
   const [newsPage, setNewsPage] = useState(1);
   const [expandedPatchId, setExpandedPatchId] = useState<string | null>(null);
@@ -91,16 +91,57 @@ export function PatchNotesView({ game, liveCatalog, liveSync }: PatchNotesViewPr
 
   const totalPatchPages = Math.max(1, Math.ceil(patches.length / PATCHES_PER_PAGE));
   const safePatchPage = Math.min(patchPage, totalPatchPages);
-  const visiblePatches = patches.slice(
-    (safePatchPage - 1) * PATCHES_PER_PAGE,
-    safePatchPage * PATCHES_PER_PAGE
+  const visiblePatches = useMemo(
+    () =>
+      patches.slice(
+        (safePatchPage - 1) * PATCHES_PER_PAGE,
+        safePatchPage * PATCHES_PER_PAGE
+      ),
+    [patches, safePatchPage]
   );
+
+  const visiblePatchBreakdowns = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        buffs: PatchBalanceItem[];
+        nerfs: PatchBalanceItem[];
+        adjustments: PatchBalanceItem[];
+        systemChanges: string[];
+      }
+    >();
+    for (const patch of visiblePatches) {
+      const hasServerBreakdown =
+        patch.balanceBreakdown &&
+        patch.balanceBreakdown.buffs.length +
+          patch.balanceBreakdown.nerfs.length +
+          patch.balanceBreakdown.adjustments.length +
+          patch.balanceBreakdown.systemChanges.length >
+          0;
+      map.set(
+        patch.id,
+        hasServerBreakdown
+          ? {
+              buffs: patch.balanceBreakdown!.buffs,
+              nerfs: patch.balanceBreakdown!.nerfs,
+              adjustments: patch.balanceBreakdown!.adjustments,
+              systemChanges: patch.balanceBreakdown!.systemChanges,
+            }
+          : parsePatchBalanceChanges(patch.highlights, heroNames)
+      );
+    }
+    return map;
+  }, [visiblePatches, heroNames]);
 
   const totalNewsPages = Math.max(1, Math.ceil(newsFeed.length / NEWS_PER_PAGE));
   const safeNewsPage = Math.min(newsPage, totalNewsPages);
-  const visibleNews = newsFeed.slice(
-    (safeNewsPage - 1) * NEWS_PER_PAGE,
-    safeNewsPage * NEWS_PER_PAGE
+  const visibleNews = useMemo(
+    () =>
+      newsFeed.slice(
+        (safeNewsPage - 1) * NEWS_PER_PAGE,
+        safeNewsPage * NEWS_PER_PAGE
+      ),
+    [newsFeed, safeNewsPage]
   );
 
   const ddragonVersion = liveCatalog?.fullVersion ?? liveSync?.fullVersion ?? game.ddragonVersion;
@@ -288,22 +329,12 @@ export function PatchNotesView({ game, liveCatalog, liveSync }: PatchNotesViewPr
                 expandedPatchId === patch.id ||
                 (expandedPatchId === null && idx === 0 && safePatchPage === 1);
 
-              const hasServerBreakdown =
-                patch.balanceBreakdown &&
-                patch.balanceBreakdown.buffs.length +
-                  patch.balanceBreakdown.nerfs.length +
-                  patch.balanceBreakdown.adjustments.length +
-                  patch.balanceBreakdown.systemChanges.length >
-                  0;
-
-              const computedBreakdown = hasServerBreakdown
-                ? {
-                    buffs: patch.balanceBreakdown!.buffs,
-                    nerfs: patch.balanceBreakdown!.nerfs,
-                    adjustments: patch.balanceBreakdown!.adjustments,
-                    systemChanges: patch.balanceBreakdown!.systemChanges,
-                  }
-                : parsePatchBalanceChanges(patch.highlights, heroNames);
+              const computedBreakdown = visiblePatchBreakdowns.get(patch.id) ?? {
+                buffs: [],
+                nerfs: [],
+                adjustments: [],
+                systemChanges: [],
+              };
 
               const officialUrl = patch.url || getFallbackOfficialPatchUrl(game.id);
 
@@ -370,7 +401,7 @@ export function PatchNotesView({ game, liveCatalog, liveSync }: PatchNotesViewPr
                   </button>
 
                   {isExpanded && (
-                    <div className="px-5 pb-5 pt-3 bg-[var(--theme-surface-alt)]/40 border-t border-[var(--theme-border)] space-y-4">
+                    <div className="animate-expand-in px-5 pb-5 pt-3 bg-[var(--theme-surface-alt)]/40 border-t border-[var(--theme-border)] space-y-4">
                       {renderBalanceGroup(patch.id, 'Buffados', computedBreakdown.buffs, 'buff')}
                       {renderBalanceGroup(patch.id, 'Nerfados', computedBreakdown.nerfs, 'nerf')}
                       {renderBalanceGroup(patch.id, 'Ajustados', computedBreakdown.adjustments, 'adjust')}
@@ -591,4 +622,4 @@ export function PatchNotesView({ game, liveCatalog, liveSync }: PatchNotesViewPr
       </aside>
     </div>
   );
-}
+});

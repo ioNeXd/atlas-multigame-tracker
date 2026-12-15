@@ -71,6 +71,7 @@ import {
   DEADLOCK_MAP_DIAMETER_METERS,
   normalizeDeadlockAccountId,
   normalizeLolRegionToOpgg,
+  normalizeProviderId,
   opggRegionToRiotCode,
   paginateItems,
   parseLolPlayerQuery,
@@ -78,8 +79,10 @@ import {
   parseOpggV3GamesPayload,
   parsePatchBalanceChanges,
   parseSteamCommunityProfileXml,
+  partitionMatchParticipants,
   selectBestSteamSearchHit,
   selectMatchesNeedingHydration,
+  shouldCacheDeadlockCatalog,
   projectDeadlockObjectivePosition,
   projectDeadlockWorldCoords,
   rankApiProviders,
@@ -1090,9 +1093,9 @@ test('buildAccountScopedMatches strictly uses real fetched livePlayerProfiles an
   assert.equal(dlComp.recentForm.length, 4);
 });
 
-test('Atlas exposes semantic version v0.8.8 and modular i18n registry with 100% EN & PT-BR coverage', () => {
-  assert.equal(ATLAS_VERSION, '0.8.8');
-  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.8');
+test('Atlas exposes semantic version v0.8.9 and modular i18n registry with 100% EN & PT-BR coverage', () => {
+  assert.equal(ATLAS_VERSION, '0.8.9');
+  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.9');
 
   const codes = REGISTERED_LOCALES.map((l) => l.code);
   assert.ok(codes.includes('pt-BR'));
@@ -2244,6 +2247,78 @@ test('coalesceInFlight deduplicates concurrent async work and cleans up on resol
     /boom/
   );
   assert.equal(errRegistry.size, 0);
+});
+
+test('normalizeProviderId canonicalizes legacy hyphenated provider IDs and migrates stored cookie profiles', () => {
+  assert.equal(normalizeProviderId('deadlock-api', 'deadlock'), 'deadlock_api');
+  assert.equal(normalizeProviderId('steam-valve', 'deadlock'), 'steam_valve');
+  assert.equal(normalizeProviderId('eternus-meta', 'deadlock'), 'eternus_meta');
+  assert.equal(normalizeProviderId('riot-ddragon', 'lol'), 'riot_ddragon');
+  assert.equal(normalizeProviderId('community-dragon', 'lol'), 'community_dragon');
+  assert.equal(normalizeProviderId('meta-index', 'lol'), 'meta_index');
+  assert.equal(normalizeProviderId('', 'deadlock'), 'deadlock_api');
+  assert.equal(normalizeProviderId(undefined, 'lol'), 'riot_ddragon');
+
+  // Legacy cookie with hyphenated preferredApis auto-migrates so Deadlock never stalls on sync mismatch
+  const migrated = normalizeCookieProfile({
+    version: 2,
+    themeMode: 'dark',
+    preferredApis: {
+      lol: 'riot-ddragon',
+      deadlock: 'deadlock-api',
+    },
+    profiles: [],
+  });
+  assert.equal(migrated.preferredApis.lol, 'riot_ddragon');
+  assert.equal(migrated.preferredApis.deadlock, 'deadlock_api');
+
+  // Fresh default cookie already uses canonical underscore IDs
+  const fresh = createDefaultProfile();
+  assert.equal(fresh.preferredApis.lol, 'riot_ddragon');
+  assert.equal(fresh.preferredApis.deadlock, 'deadlock_api');
+
+  // Sync key & provider match treat legacy hyphenated and canonical underscore IDs identically
+  assert.equal(
+    getProfileSyncCacheKey('deadlock', '795611887', 'deadlock-api'),
+    getProfileSyncCacheKey('deadlock', '795611887', 'deadlock_api')
+  );
+  assert.equal(
+    isProfileSyncedWithProvider(
+      { gameId: 'deadlock', providerId: 'deadlock-api' } as Parameters<typeof isProfileSyncedWithProvider>[0],
+      'deadlock',
+      'deadlock_api'
+    ),
+    true
+  );
+});
+
+test('normalizeDeadlockAccountId handles Steam Community profile URLs and Steam3 brackets', () => {
+  assert.equal(
+    normalizeDeadlockAccountId('https://steamcommunity.com/profiles/76561198755877615/'),
+    '795611887'
+  );
+  assert.equal(normalizeDeadlockAccountId('[U:1:795611887]'), '795611887');
+  assert.equal(normalizeDeadlockAccountId('76561198755877615'), '795611887');
+});
+
+test('shouldCacheDeadlockCatalog prevents poisoning cache with empty static catalog responses', () => {
+  assert.equal(shouldCacheDeadlockCatalog(0, 0), false);
+  assert.equal(shouldCacheDeadlockCatalog(38, 0), false);
+  assert.equal(shouldCacheDeadlockCatalog(0, 120), false);
+  assert.equal(shouldCacheDeadlockCatalog(38, 120), true);
+});
+
+test('partitionMatchParticipants splits teamA/teamB and computes exact maxDamage floor', () => {
+  const sample = BUILTIN_GAMES.deadlock.matches[0].participants;
+  const partitioned = partitionMatchParticipants(sample);
+  assert.equal(partitioned.teamA.length + partitioned.teamB.length, sample.length);
+  assert.ok(partitioned.teamA.every((p) => p.team === 'teamA'));
+  assert.ok(partitioned.teamB.every((p) => p.team === 'teamB'));
+  assert.equal(
+    partitioned.maxDamage,
+    Math.max(1, ...sample.map((p) => p.damageToHeroes))
+  );
+  assert.deepEqual(partitionMatchParticipants([]), { teamA: [], teamB: [], maxDamage: 1 });
 });
 
 

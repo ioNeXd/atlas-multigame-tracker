@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -94,7 +94,7 @@ const ALL_METRICS_COLORS = {
   resourcePerMin: '#38BDF8',
 };
 
-export function PlayerProfileView({
+export const PlayerProfileView = memo(function PlayerProfileView({
   game,
   liveCatalog,
   activeProvider,
@@ -134,6 +134,8 @@ export function PlayerProfileView({
   const [loadingMatchIds, setLoadingMatchIds] = useState<Record<string, boolean>>({});
   const inFlightMatchIdsRef = useRef<Set<string>>(new Set());
   const attemptedLolHydrationIdsRef = useRef<Set<string>>(new Set());
+  const enrichedMatchesByIdRef = useRef<Record<string, MatchRecord>>({});
+  const combinedProfileMatchesLenRef = useRef(0);
   const activeProfileIdRef = useRef<string | null>(null);
   const requestSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
@@ -282,6 +284,9 @@ export function PlayerProfileView({
     [displayedProfile?.matches, extraLoadedMatches]
   );
 
+  enrichedMatchesByIdRef.current = enrichedMatchesById;
+  combinedProfileMatchesLenRef.current = combinedProfileMatches.length;
+
   const resolvedMatches = useMemo(
     () => mergeEnrichedMatches(combinedProfileMatches, enrichedMatchesById),
     [combinedProfileMatches, enrichedMatchesById]
@@ -341,7 +346,7 @@ export function PlayerProfileView({
 
       if (game.id === 'lol') {
         const skipIds = new Set<string>([
-          ...Object.keys(enrichedMatchesById),
+          ...Object.keys(enrichedMatchesByIdRef.current),
           ...inFlightMatchIdsRef.current,
           ...attemptedLolHydrationIdsRef.current,
         ]);
@@ -365,7 +370,7 @@ export function PlayerProfileView({
           region: displayedProfile.region,
           provider: activeProvider.id,
           puuid: displayedProfile.puuid,
-          limit: Math.max(30, combinedProfileMatches.length),
+          limit: Math.max(30, combinedProfileMatchesLenRef.current),
           forceRefresh: true,
         })
           .then((pageRes) => {
@@ -400,7 +405,7 @@ export function PlayerProfileView({
 
       if (game.id !== 'deadlock') return;
       const skipIds = new Set<string>([
-        ...Object.keys(enrichedMatchesById),
+        ...Object.keys(enrichedMatchesByIdRef.current),
         ...inFlightMatchIdsRef.current,
       ]);
       const visibleToHydrate = selectMatchesNeedingHydration(visibleMatches, skipIds);
@@ -479,76 +484,83 @@ export function PlayerProfileView({
       displayedProfile?.puuid,
       displayedProfile?.matches,
       activeProvider.id,
-      combinedProfileMatches.length,
-      enrichedMatchesById,
     ]
   );
 
-  const handleExpandMatch = async (match: MatchRecord) => {
-    if (
-      !displayedProfile?.identifier ||
-      enrichedMatchesById[match.id] ||
-      inFlightMatchIdsRef.current.has(match.id)
-    ) {
-      return;
-    }
+  const handleExpandMatch = useCallback(
+    async (match: MatchRecord) => {
+      if (
+        !displayedProfile?.identifier ||
+        enrichedMatchesByIdRef.current[match.id] ||
+        inFlightMatchIdsRef.current.has(match.id)
+      ) {
+        return;
+      }
 
-    if (game.id === 'lol') {
-      if (match.detailsLoaded && match.participants.length >= 2) return;
-      const profileIdSnapshot = displayedProfile.identifier;
+      if (game.id === 'lol') {
+        if (match.detailsLoaded && match.participants.length >= 2) return;
+        const profileIdSnapshot = displayedProfile.identifier;
+        inFlightMatchIdsRef.current.add(match.id);
+        setExpandingMatchId(match.id);
+        try {
+          const pageRes = await fetchLolPlayerMatchesPage(displayedProfile.identifier, {
+            region: displayedProfile.region,
+            provider: activeProvider.id,
+            puuid: displayedProfile.puuid,
+            limit: Math.max(30, combinedProfileMatchesLenRef.current),
+            forceRefresh: true,
+          });
+          if (activeProfileIdRef.current !== profileIdSnapshot) return;
+          const hydrated = pageRes?.matches.find((m) => m.id === match.id);
+          if (hydrated && hydrated.participants.length >= 2) {
+            setEnrichedMatchesById((prev) => ({
+              ...prev,
+              [match.id]: { ...hydrated, detailsLoaded: true },
+            }));
+          }
+        } finally {
+          inFlightMatchIdsRef.current.delete(match.id);
+          setExpandingMatchId((prev) => (prev === match.id ? null : prev));
+        }
+        return;
+      }
+
+      if (game.id !== 'deadlock' || !match.rawMatchId || match.detailsLoaded) {
+        return;
+      }
+      const targetIdentifier = displayedProfile.identifier;
       inFlightMatchIdsRef.current.add(match.id);
       setExpandingMatchId(match.id);
       try {
-        const pageRes = await fetchLolPlayerMatchesPage(displayedProfile.identifier, {
-          region: displayedProfile.region,
-          provider: activeProvider.id,
-          puuid: displayedProfile.puuid,
-          limit: Math.max(30, combinedProfileMatches.length),
-          forceRefresh: true,
-        });
-        if (activeProfileIdRef.current !== profileIdSnapshot) return;
-        const hydrated = pageRes?.matches.find((m) => m.id === match.id);
-        if (hydrated && hydrated.participants.length >= 2) {
+        const details = await fetchDeadlockMatchDetails(match.rawMatchId, targetIdentifier);
+        if (details && details.participants.length >= 2) {
+          const updated: MatchRecord = {
+            ...match,
+            durationSeconds: details.durationSeconds ?? match.durationSeconds,
+            teamAKills: details.teamAKills,
+            teamBKills: details.teamBKills,
+            damagePerMin: details.damagePerMin ?? match.damagePerMin,
+            participants: details.participants,
+            detailsLoaded: true,
+          };
           setEnrichedMatchesById((prev) => ({
             ...prev,
-            [match.id]: { ...hydrated, detailsLoaded: true },
+            [match.id]: updated,
           }));
         }
       } finally {
         inFlightMatchIdsRef.current.delete(match.id);
         setExpandingMatchId((prev) => (prev === match.id ? null : prev));
       }
-      return;
-    }
-
-    if (game.id !== 'deadlock' || !match.rawMatchId || match.detailsLoaded) {
-      return;
-    }
-    const targetIdentifier = displayedProfile.identifier;
-    inFlightMatchIdsRef.current.add(match.id);
-    setExpandingMatchId(match.id);
-    try {
-      const details = await fetchDeadlockMatchDetails(match.rawMatchId, targetIdentifier);
-      if (details && details.participants.length >= 2) {
-        const updated: MatchRecord = {
-          ...match,
-          durationSeconds: details.durationSeconds ?? match.durationSeconds,
-          teamAKills: details.teamAKills,
-          teamBKills: details.teamBKills,
-          damagePerMin: details.damagePerMin ?? match.damagePerMin,
-          participants: details.participants,
-          detailsLoaded: true,
-        };
-        setEnrichedMatchesById((prev) => ({
-          ...prev,
-          [match.id]: updated,
-        }));
-      }
-    } finally {
-      inFlightMatchIdsRef.current.delete(match.id);
-      setExpandingMatchId((prev) => (prev === match.id ? null : prev));
-    }
-  };
+    },
+    [
+      game.id,
+      displayedProfile?.identifier,
+      displayedProfile?.region,
+      displayedProfile?.puuid,
+      activeProvider.id,
+    ]
+  );
 
   const leftPaneRef = useRef<HTMLElement>(null);
   const rightPaneRef = useRef<HTMLDivElement>(null);
@@ -642,55 +654,68 @@ export function PlayerProfileView({
     }
   };
 
-  const handleInspectParticipantPlayer = async (participant: MatchParticipant) => {
-    if (participant.isCurrentUser && inspectedProfile && liveLinkedProfile) {
-      requestSeqRef.current += 1;
-      setInspectedProfile(null);
-      leftPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-      rightPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-      return;
-    }
+  const handleLoadPlayerRef = useRef(handleLoadPlayer);
+  handleLoadPlayerRef.current = handleLoadPlayer;
+  const inspectedProfileRef = useRef(inspectedProfile);
+  inspectedProfileRef.current = inspectedProfile;
+  const liveLinkedProfileRef = useRef(liveLinkedProfile);
+  liveLinkedProfileRef.current = liveLinkedProfile;
+  const displayedRegionRef = useRef(displayedProfile?.region);
+  displayedRegionRef.current = displayedProfile?.region;
 
-    const rawTag = (participant.tagOrId || '').trim();
-    if (game.id === 'deadlock') {
-      const normalized = normalizeDeadlockAccountId(rawTag);
-      if (normalized) {
-        await handleLoadPlayer({
-          id: normalized,
-          displayName: participant.playerName,
-          subtitle: `Steam #${normalized}`,
-        });
+  const handleInspectParticipantPlayer = useCallback(
+    async (participant: MatchParticipant) => {
+      if (participant.isCurrentUser && inspectedProfileRef.current && liveLinkedProfileRef.current) {
+        requestSeqRef.current += 1;
+        setInspectedProfile(null);
+        leftPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+        rightPaneRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
-      setLoadingProfile(true);
-      try {
-        const hits = await searchGamePlayers('deadlock', participant.playerName);
-        const best = selectBestSteamSearchHit(hits, participant.playerName);
-        if (best) {
-          await handleLoadPlayer(best);
+
+      const rawTag = (participant.tagOrId || '').trim();
+      if (game.id === 'deadlock') {
+        const normalized = normalizeDeadlockAccountId(rawTag);
+        if (normalized) {
+          await handleLoadPlayerRef.current({
+            id: normalized,
+            displayName: participant.playerName,
+            subtitle: `Steam #${normalized}`,
+          });
           return;
         }
-      } finally {
-        setLoadingProfile(false);
+        setLoadingProfile(true);
+        try {
+          const hits = await searchGamePlayers('deadlock', participant.playerName);
+          const best = selectBestSteamSearchHit(hits, participant.playerName);
+          if (best) {
+            await handleLoadPlayerRef.current(best);
+            return;
+          }
+        } finally {
+          setLoadingProfile(false);
+        }
+        setSearchError(
+          `Não foi possível localizar o Steam ID exato de "${participant.playerName}" na Deadlock API.`
+        );
+        return;
       }
-      setSearchError(
-        `Não foi possível localizar o Steam ID exato de "${participant.playerName}" na Deadlock API.`
-      );
-      return;
-    }
 
-    const riotId = rawTag.includes('#')
-      ? rawTag
-      : participant.playerName.includes('#')
-        ? participant.playerName
-        : `${participant.playerName}#${displayedProfile?.region || 'BR1'}`;
-    await handleLoadPlayer({
-      id: riotId,
-      displayName: riotId,
-      subtitle: 'Riot ID',
-      region: displayedProfile?.region,
-    });
-  };
+      const region = displayedRegionRef.current;
+      const riotId = rawTag.includes('#')
+        ? rawTag
+        : participant.playerName.includes('#')
+          ? participant.playerName
+          : `${participant.playerName}#${region || 'BR1'}`;
+      await handleLoadPlayerRef.current({
+        id: riotId,
+        displayName: riotId,
+        subtitle: 'Riot ID',
+        region,
+      });
+    },
+    [game.id]
+  );
 
   // Auto-load player when clicked from Hub search or Global Leaderboard
   useEffect(() => {
@@ -828,31 +853,39 @@ export function PlayerProfileView({
 
   const axisColor = themeMode === 'dark' ? '#94A3B8' : '#475569';
   const gridColor = themeMode === 'dark' ? 'rgba(148,163,184,0.12)' : 'rgba(15,23,42,0.08)';
-  const tooltipStyle = {
-    backgroundColor: 'var(--theme-surface)',
-    borderColor: 'var(--theme-border)',
-    borderRadius: '8px',
-    fontSize: '12px',
-    color: themeMode === 'dark' ? '#F8FAFC' : '#0F172A',
-  };
+  const tooltipStyle = useMemo(
+    () => ({
+      backgroundColor: 'var(--theme-surface)',
+      borderColor: 'var(--theme-border)',
+      borderRadius: '8px',
+      fontSize: '12px',
+      color: themeMode === 'dark' ? '#F8FAFC' : '#0F172A',
+    }),
+    [themeMode]
+  );
 
   useEffect(() => {
     setHeroFilter('all');
   }, [displayedProfile?.identifier]);
 
-  const chartMetricMeta: Record<
-    Exclude<PlayerChartMetric, 'all'>,
-    { label: string; unit: string; color: string }
-  > = {
-    kda: { label: 'KDA', unit: '', color: ALL_METRICS_COLORS.kda },
-    winRateCum: { label: 'Winrate', unit: '%', color: ALL_METRICS_COLORS.winRateCum },
-    damagePerMin: { label: 'Dano/min', unit: '', color: ALL_METRICS_COLORS.damagePerMin },
-    resourcePerMin: {
-      label: game.resourceShort,
-      unit: '',
-      color: ALL_METRICS_COLORS.resourcePerMin,
-    },
-  };
+  const chartMetricMeta = useMemo<
+    Record<
+      Exclude<PlayerChartMetric, 'all'>,
+      { label: string; unit: string; color: string }
+    >
+  >(
+    () => ({
+      kda: { label: 'KDA', unit: '', color: ALL_METRICS_COLORS.kda },
+      winRateCum: { label: 'Winrate', unit: '%', color: ALL_METRICS_COLORS.winRateCum },
+      damagePerMin: { label: 'Dano/min', unit: '', color: ALL_METRICS_COLORS.damagePerMin },
+      resourcePerMin: {
+        label: game.resourceShort,
+        unit: '',
+        color: ALL_METRICS_COLORS.resourcePerMin,
+      },
+    }),
+    [game.resourceShort]
+  );
 
   // Unique heroes played in recent performance series (for Hero Filter dropdown)
   const playedHeroOptions = useMemo(() => {
@@ -2185,4 +2218,4 @@ export function PlayerProfileView({
       )}
     </div>
   );
-}
+});

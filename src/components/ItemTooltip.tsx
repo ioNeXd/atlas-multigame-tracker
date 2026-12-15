@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { CatalogItem } from '../lib/types';
 import { AttributeIcon } from './GameAssets';
@@ -17,7 +17,7 @@ function formatBuyTime(seconds?: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export function ItemTooltip({
+export const ItemTooltip = memo(function ItemTooltip({
   item,
   currencyLabel,
   children,
@@ -239,4 +239,4 @@ export function ItemTooltip({
         )}
     </div>
   );
-}
+});

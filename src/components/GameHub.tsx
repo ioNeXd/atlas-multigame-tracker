@@ -1,7 +1,7 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { Check, Clock, Database, RefreshCw } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
-import { rankApiProviders } from '../lib/analytics';
+import { normalizeProviderId, rankApiProviders } from '../lib/analytics';
 import { fetchLiveGameCatalog, syncLiveGameMetadata } from '../lib/gameRegistry';
 import type {
   GameAdapter,
@@ -88,7 +88,7 @@ function formatApiTimestamp(isoString?: string): string {
   });
 }
 
-export function GameHub({
+export const GameHub = memo(function GameHub({
   game,
   initialCatalog,
   preferredApiId,
@@ -135,8 +135,10 @@ export function GameHub({
     [game.apiProviders]
   );
 
+  const normalizedPreferredApi = normalizeProviderId(preferredApiId, game.id);
   const activeProvider =
-    rankedProviders.find((p) => p.id === preferredApiId) ?? rankedProviders[0];
+    rankedProviders.find((p) => normalizeProviderId(p.id, game.id) === normalizedPreferredApi) ??
+    rankedProviders[0];
 
   useEffect(() => {
     setSelectedHeroState(null);
@@ -199,7 +201,7 @@ export function GameHub({
     };
   }, [game, activeProvider?.id]);
 
-  const handleManualRefresh = () => {
+  const handleManualRefresh = useCallback(() => {
     const providerId = activeProvider?.id ?? 'default';
     setSyncing(true);
     Promise.all([
@@ -230,7 +232,7 @@ export function GameHub({
         setLastSyncedIso(new Date().toISOString());
       })
       .finally(() => setSyncing(false));
-  };
+  }, [activeProvider?.id, game, linkedAccounts, onRefreshAccountLive]);
 
   const currentCatalog =
     liveCatalog?.gameId === game.id
@@ -240,22 +242,45 @@ export function GameHub({
         : null;
   const currentSync = liveSync?.gameId === game.id ? liveSync : null;
 
-  const allHeroes = currentCatalog?.heroes?.length ? currentCatalog.heroes : game.tierList;
+  const allHeroes = useMemo(
+    () => (currentCatalog?.heroes?.length ? currentCatalog.heroes : game.tierList),
+    [currentCatalog?.heroes, game.tierList]
+  );
 
-  const handleInspectHeroByName = (heroName: string) => {
-    const found =
-      allHeroes.find((h) => h.name.toLowerCase() === heroName.toLowerCase()) ??
-      allHeroes.find((h) => h.assetKey.toLowerCase() === heroName.toLowerCase());
-    if (found) {
-      setSelectedHeroState({ gameId: game.id, hero: found });
+  const handleInspectHeroByName = useCallback(
+    (heroName: string) => {
+      const lower = heroName.toLowerCase();
+      const found =
+        allHeroes.find((h) => h.name.toLowerCase() === lower) ??
+        allHeroes.find((h) => h.assetKey.toLowerCase() === lower);
+      if (found) {
+        setSelectedHeroState({ gameId: game.id, hero: found });
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    [allHeroes, game.id]
+  );
+
+  const handleSelectHero = useCallback(
+    (hero: TierEntry) => {
+      setSelectedHeroState({ gameId: game.id, hero });
       window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  };
+    },
+    [game.id]
+  );
 
-  const handleSelectHero = (hero: TierEntry) => {
-    setSelectedHeroState({ gameId: game.id, hero });
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  const handleBackFromHero = useCallback(() => {
+    setSelectedHeroState(null);
+  }, []);
+
+  const handleInspectPlayerFromRanking = useCallback(
+    (target: { id: string; name: string; region?: string; avatarUrl?: string }) => {
+      setExternalInspectTarget({ ...target, ts: Date.now() });
+      setActiveTab('profile');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    []
+  );
 
   const ddragonVersion =
     game.id === 'lol' && (currentCatalog?.fullVersion || currentSync?.fullVersion)
@@ -275,19 +300,21 @@ export function GameHub({
     <div className="space-y-6">
       {/* When inspecting a specific Hero, render the dedicated Hero Detail Page with Builds & Path */}
       {selectedHero ? (
-        <Suspense fallback={<SubViewFallback />}>
-          <HeroDetailView
-            key={`${game.id}:${selectedHero.id}`}
-            game={game}
-            hero={selectedHero}
-            allHeroes={allHeroes}
-            catalogItems={currentCatalog?.items}
-            runeTrees={currentCatalog?.runeTrees}
-            ddragonVersion={ddragonVersion}
-            onBack={() => setSelectedHeroState(null)}
-            onSelectHero={handleSelectHero}
-          />
-        </Suspense>
+        <div key={`${game.id}:hero:${selectedHero.id}`} className="animate-tab-panel-in">
+          <Suspense fallback={<SubViewFallback />}>
+            <HeroDetailView
+              key={`${game.id}:${selectedHero.id}`}
+              game={game}
+              hero={selectedHero}
+              allHeroes={allHeroes}
+              catalogItems={currentCatalog?.items}
+              runeTrees={currentCatalog?.runeTrees}
+              ddragonVersion={ddragonVersion}
+              onBack={handleBackFromHero}
+              onSelectHero={handleSelectHero}
+            />
+          </Suspense>
+        </div>
       ) : (
         <>
           {/* Centered Official Game Logo Header + Subtitle + Compact API Strip (up to 5 APIs) + Timestamp + Sync */}
@@ -363,9 +390,9 @@ export function GameHub({
                       aria-pressed={isSelected}
                       title={`${provider.name} (${provider.rankScore}/100) — ${provider.perspectiveSummary}`}
                       onClick={() => onChangePreferredApi(game.id, provider.id)}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-all duration-150 active:scale-[0.98] whitespace-nowrap ${
                         isSelected
-                          ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)] font-semibold'
+                          ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)] font-semibold shadow-xs'
                           : 'text-slate-600 dark:text-slate-300 hover:bg-slate-500/10 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
@@ -426,10 +453,10 @@ export function GameHub({
                       onMouseEnter={() => void subViewLoaders[tab.id]()}
                       onFocus={() => void subViewLoaders[tab.id]()}
                       onClick={() => setActiveTab(tab.id)}
-                      className={`px-4 py-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                      className={`px-4 py-3 text-sm font-medium border-b-2 transition-all duration-150 whitespace-nowrap shrink-0 ${
                         active
-                          ? 'text-slate-900 dark:text-white border-[var(--game-accent)]'
-                          : 'text-slate-500 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-slate-200'
+                          ? 'text-slate-900 dark:text-white border-[var(--game-accent)] font-semibold'
+                          : 'text-slate-500 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-slate-200 hover:border-slate-400/40'
                       }`}
                     >
                       {tab.label}
@@ -440,7 +467,7 @@ export function GameHub({
             </nav>
 
             {/* Sub-View Content */}
-            <div>
+            <div key={`${game.id}:${activeTab}`} className="animate-tab-panel-in">
               <Suspense fallback={<SubViewFallback />}>
                 {activeTab === 'profile' && activeProvider && (
                   <PlayerProfileView
@@ -475,11 +502,7 @@ export function GameHub({
                     game={game}
                     liveCatalog={currentCatalog}
                     ddragonVersion={ddragonVersion}
-                    onInspectPlayer={(target) => {
-                      setExternalInspectTarget({ ...target, ts: Date.now() });
-                      setActiveTab('profile');
-                      window.scrollTo({ top: 0, behavior: 'smooth' });
-                    }}
+                    onInspectPlayer={handleInspectPlayerFromRanking}
                     onInspectHeroByName={handleInspectHeroByName}
                   />
                 )}
@@ -517,4 +540,4 @@ export function GameHub({
         )}
     </div>
   );
-}
+});

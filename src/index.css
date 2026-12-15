@@ -130,3 +130,121 @@ h1, h2, h3, h4, .font-display {
   content-visibility: auto;
   contain-intrinsic-size: auto 136px;
 }
+
+/* Smooth GPU-composited UI transitions (modals, drawer, game/tab switching, expandable cards) */
+@keyframes atlas-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes atlas-backdrop-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes atlas-modal-panel-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes atlas-modal-panel-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.975);
+  }
+}
+
+@keyframes atlas-drawer-in {
+  from {
+    transform: translate3d(-100%, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes atlas-drawer-out {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(-100%, 0, 0);
+  }
+}
+
+@keyframes atlas-tab-panel-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes atlas-expand-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-modal-backdrop-in {
+  animation: atlas-backdrop-in 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-modal-backdrop-out {
+  animation: atlas-backdrop-out 150ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.animate-modal-panel-in {
+  animation: atlas-modal-panel-in 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.animate-modal-panel-out {
+  animation: atlas-modal-panel-out 150ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.animate-drawer-in {
+  animation: atlas-drawer-in 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform;
+}
+
+.animate-drawer-out {
+  animation: atlas-drawer-out 170ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  will-change: transform;
+}
+
+.animate-tab-panel-in {
+  animation: atlas-tab-panel-in 210ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-expand-in {
+  animation: atlas-expand-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+

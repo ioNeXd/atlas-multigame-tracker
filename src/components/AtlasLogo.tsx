@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ATLAS_VERSION_LABEL } from '../lib/version';
 
 interface AtlasLogoProps {
@@ -13,7 +14,7 @@ const ICON_SIZES = {
   lg: 'h-12 w-12',
 };
 
-export function AtlasLogo({
+export const AtlasLogo = memo(function AtlasLogo({
   size = 'sm',
   showWordmark = true,
   showVersion = true,
@@ -84,4 +85,4 @@ export function AtlasLogo({
       )}
     </span>
   );
-}
+});

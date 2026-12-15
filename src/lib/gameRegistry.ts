@@ -9,7 +9,7 @@ import type {
   PlayerProfileData,
   PlayerSearchHit,
 } from './types';
-import { coalesceInFlight, createBoundedTtlCache } from './analytics';
+import { coalesceInFlight, createBoundedTtlCache, normalizeProviderId } from './analytics';
 import {
   isJsonContentType,
   resolveApiEndpointUrl,
@@ -641,7 +641,7 @@ const DEADLOCK_ADAPTER: GameAdapter = {
   accountPlaceholder: 'SteamID64 ou Vanity (ex: steam:kaelen_ny)',
   // 100% Official Valve Steam CDN Artwork for Deadlock (AppID 1422450)
   heroBannerPath: 'https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1422450/fa25560cf85debe669f5d4acd76cf81b0943019b/ss_fa25560cf85debe669f5d4acd76cf81b0943019b.1920x1080.jpg',
-  cardBannerPath: 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1422450/library_hero.jpg',
+  cardBannerPath: 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1422450/header.jpg',
   logoUrl: 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1422450/logo_2x.png',
   teamSize: 6,
   itemSlotCount: 10,
@@ -1145,7 +1145,8 @@ export async function syncLiveGameMetadata(
   adapter: GameAdapter,
   providerId: string
 ): Promise<LiveSyncResult> {
-  const cacheKey = `${adapter.id}:${providerId}`;
+  const effectiveProvider = normalizeProviderId(providerId, adapter.id);
+  const cacheKey = `${adapter.id}:${effectiveProvider}`;
   const cached = liveSyncClientCache.get(cacheKey);
   if (cached) {
     return { ...cached, fromCache: true };
@@ -1154,12 +1155,12 @@ export async function syncLiveGameMetadata(
   return coalesceInFlight(liveSyncInFlight, cacheKey, async () => {
     if (adapter.liveApiRoute) {
       const data = await fetchBackendJson<Record<string, unknown>>(
-        `${adapter.liveApiRoute}?provider=${encodeURIComponent(providerId)}`
+        `${adapter.liveApiRoute}?provider=${encodeURIComponent(effectiveProvider)}`
       );
       if (data) {
         const res: LiveSyncResult = {
           gameId: adapter.id,
-          provider: providerId,
+          provider: effectiveProvider,
           sourceMode: data.sourceMode === 'live' ? 'live' : 'snapshot',
           patch: String(data.patch || adapter.patch),
           fullVersion: String(data.fullVersion || adapter.patch),
@@ -1172,7 +1173,9 @@ export async function syncLiveGameMetadata(
           syncedAt: String(data.syncedAt || new Date().toISOString()),
           fromCache: Boolean(data.fromCache),
         };
-        liveSyncClientCache.set(cacheKey, res, 5 * 60 * 1000);
+        if (res.sourceMode === 'live' && res.entityCount > 0) {
+          liveSyncClientCache.set(cacheKey, res, 5 * 60 * 1000);
+        }
         return res;
       }
     }
@@ -1181,13 +1184,17 @@ export async function syncLiveGameMetadata(
     try {
       const engine = await loadStaticEngine();
       if (adapter.id === 'lol') {
-        const res = await engine.getLolLiveSync(providerId);
-        liveSyncClientCache.set(cacheKey, res, 5 * 60 * 1000);
+        const res = await engine.getLolLiveSync(effectiveProvider);
+        if (res.sourceMode === 'live' && res.entityCount > 0) {
+          liveSyncClientCache.set(cacheKey, res, 5 * 60 * 1000);
+        }
         return res;
       }
       if (adapter.id === 'deadlock') {
-        const res = await engine.getDeadlockLiveSync(providerId);
-        liveSyncClientCache.set(cacheKey, res, 5 * 60 * 1000);
+        const res = await engine.getDeadlockLiveSync(effectiveProvider);
+        if (res.sourceMode === 'live' && res.entityCount > 0) {
+          liveSyncClientCache.set(cacheKey, res, 5 * 60 * 1000);
+        }
         return res;
       }
     } catch {
@@ -1196,7 +1203,7 @@ export async function syncLiveGameMetadata(
 
     return {
       gameId: adapter.id,
-      provider: providerId,
+      provider: effectiveProvider,
       sourceMode: 'snapshot',
       patch: adapter.patch,
       fullVersion: adapter.ddragonVersion ?? adapter.patch,
@@ -1212,8 +1219,7 @@ export async function fetchLiveGameCatalog(
   forceRefresh = false,
   providerId?: string
 ): Promise<LiveGameCatalog | null> {
-  const effectiveProvider =
-    providerId || (gameId === 'lol' ? 'riot_ddragon' : 'deadlock_api');
+  const effectiveProvider = normalizeProviderId(providerId, gameId);
   const cacheKey = `${gameId}:${effectiveProvider}`;
   if (!forceRefresh) {
     const cached = catalogClientCache.get(cacheKey);
@@ -1235,7 +1241,9 @@ export async function fetchLiveGameCatalog(
       `/api/games/${encodeURIComponent(gameId)}/catalog${querySuffix}`
     );
     if (backendData) {
-      catalogClientCache.set(cacheKey, backendData, 5 * 60 * 1000);
+      if (backendData.sourceMode === 'live' && backendData.heroes.length > 0) {
+        catalogClientCache.set(cacheKey, backendData, 5 * 60 * 1000);
+      }
       return backendData;
     }
 
@@ -1248,7 +1256,9 @@ export async function fetchLiveGameCatalog(
             ? await engine.getDeadlockCatalog(forceRefresh, effectiveProvider)
             : null;
       if (staticData) {
-        catalogClientCache.set(cacheKey, staticData, 5 * 60 * 1000);
+        if (staticData.sourceMode === 'live' && staticData.heroes.length > 0) {
+          catalogClientCache.set(cacheKey, staticData, 5 * 60 * 1000);
+        }
         return staticData;
       }
     } catch {
@@ -1361,8 +1371,7 @@ export async function fetchGamePlayerProfile(
     forceRefresh?: boolean;
   }
 ): Promise<PlayerProfileData | null> {
-  const effectiveProvider =
-    meta?.provider || (gameId === 'lol' ? 'riot_ddragon' : 'deadlock_api');
+  const effectiveProvider = normalizeProviderId(meta?.provider, gameId);
   const qs = new URLSearchParams();
   if (meta?.name) qs.set('name', meta.name);
   if (meta?.avatar) qs.set('avatar', meta.avatar);
@@ -1424,7 +1433,7 @@ export async function fetchLolPlayerMatchesPage(
     forceRefresh?: boolean;
   }
 ): Promise<LolMatchesPageResponse | null> {
-  const effectiveProvider = opts?.provider || 'riot_ddragon';
+  const effectiveProvider = normalizeProviderId(opts?.provider, 'lol');
   const qs = new URLSearchParams();
   if (opts?.region && opts.region.toLowerCase() !== 'auto') qs.set('region', opts.region);
   if (effectiveProvider) qs.set('provider', effectiveProvider);

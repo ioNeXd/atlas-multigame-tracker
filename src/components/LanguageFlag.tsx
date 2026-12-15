@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { FlagCode } from '../i18n/types';
 
 interface LanguageFlagProps {
@@ -8,7 +9,7 @@ interface LanguageFlagProps {
 /**
  * Crisp inline SVG flags (never relies on inconsistent OS flag emojis).
  */
-export function LanguageFlag({ flagCode, className = 'h-3.5 w-5' }: LanguageFlagProps) {
+export const LanguageFlag = memo(function LanguageFlag({ flagCode, className = 'h-3.5 w-5' }: LanguageFlagProps) {
   if (flagCode === 'br') {
     return (
       <svg
@@ -96,4 +97,4 @@ export function LanguageFlag({ flagCode, className = 'h-3.5 w-5' }: LanguageFlag
       <line x1="7" y1="8" x2="17" y2="8" stroke="#38BDF8" strokeWidth="1" />
     </svg>
   );
-}
+});

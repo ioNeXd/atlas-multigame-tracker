@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -46,7 +46,7 @@ interface SidebarProps {
   onResizeDesktopWidth: (nextWidth: number) => void;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   route,
   onNavigate,
   games,
@@ -67,6 +67,23 @@ export function Sidebar({
 }: SidebarProps) {
   const { localeCode, locales, setLocaleCode, setPreviewCustomDraft, t } = useI18n();
   const [isDraggingResize, setIsDraggingResize] = useState(false);
+  const [drawerRendered, setDrawerRendered] = useState(mobileOpen);
+  const [drawerExiting, setDrawerExiting] = useState(false);
+
+  useEffect(() => {
+    if (mobileOpen) {
+      setDrawerRendered(true);
+      setDrawerExiting(false);
+      return;
+    }
+    if (!drawerRendered) return;
+    setDrawerExiting(true);
+    const timer = window.setTimeout(() => {
+      setDrawerRendered(false);
+      setDrawerExiting(false);
+    }, 175);
+    return () => window.clearTimeout(timer);
+  }, [mobileOpen, drawerRendered]);
 
   const profileSummaries = useMemo(
     () => profiles.map((p) => ({ group: p, stats: computeProfileSummary(p, games) })),
@@ -140,26 +157,34 @@ export function Sidebar({
           <button
             type="button"
             onClick={() => handleSelect({ type: 'hub' })}
-            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium border-l-2 transition-all duration-150 ${
               route.type === 'hub'
-                ? 'bg-[var(--game-accent-soft)] text-[var(--game-accent)] font-semibold'
-                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-500/10'
+                ? 'bg-[var(--game-accent-soft)] border-[var(--game-accent)] text-slate-900 dark:text-white font-semibold'
+                : 'border-transparent text-slate-700 dark:text-slate-300 hover:bg-slate-500/10'
             }`}
           >
-            <Compass className="h-4 w-4 shrink-0" />
+            <Compass
+              className="h-4 w-4 shrink-0"
+              style={route.type === 'hub' ? { color: 'var(--game-accent)' } : undefined}
+              aria-hidden="true"
+            />
             <span className="truncate">{t('nav.hub')}</span>
           </button>
 
           <button
             type="button"
             onClick={() => handleSelect({ type: 'dashboard' })}
-            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium border-l-2 transition-all duration-150 ${
               route.type === 'dashboard'
-                ? 'bg-[var(--game-accent-soft)] text-[var(--game-accent)] font-semibold'
-                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-500/10'
+                ? 'bg-[var(--game-accent-soft)] border-[var(--game-accent)] text-slate-900 dark:text-white font-semibold'
+                : 'border-transparent text-slate-700 dark:text-slate-300 hover:bg-slate-500/10'
             }`}
           >
-            <LayoutDashboard className="h-4 w-4 shrink-0" />
+            <LayoutDashboard
+              className="h-4 w-4 shrink-0"
+              style={route.type === 'dashboard' ? { color: 'var(--game-accent)' } : undefined}
+              aria-hidden="true"
+            />
             <span className="truncate">{t('nav.dashboard')}</span>
           </button>
         </div>
@@ -176,10 +201,10 @@ export function Sidebar({
                 key={g.id}
                 type="button"
                 onClick={() => handleSelect({ type: 'game', gameId: g.id })}
-                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm font-medium border-l-2 transition-all duration-150 ${
                   active
-                    ? 'bg-[var(--game-accent-soft)] text-[var(--game-accent)] font-semibold'
-                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-500/10'
+                    ? 'bg-[var(--game-accent-soft)] border-[var(--game-accent)] text-slate-900 dark:text-white font-semibold'
+                    : 'border-transparent text-slate-700 dark:text-slate-300 hover:bg-slate-500/10'
                 }`}
               >
                 <span className="flex items-center gap-2.5 min-w-0">
@@ -403,7 +428,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={onToggleThemeMode}
-          aria-label="Alternar modo claro e escuro"
+          title="Alternar modo claro e escuro"
           className="surface-alt w-full flex items-center justify-between px-3 py-2 rounded-lg border text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[var(--game-accent)] transition-colors"
         >
           <span className="flex items-center gap-2">
@@ -478,15 +503,19 @@ export function Sidebar({
       )}
 
       {/* Mobile Drawer */}
-      {mobileOpen && (
+      {drawerRendered && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
+            className={`fixed inset-0 bg-slate-950/60 backdrop-blur-xs ${
+              drawerExiting ? 'animate-modal-backdrop-out pointer-events-none' : 'animate-modal-backdrop-in'
+            }`}
             onClick={onCloseMobile}
             aria-hidden="true"
           />
           <aside
-            className="relative z-10 w-72 max-w-[82vw] h-full border-r shadow-2xl"
+            className={`relative z-10 w-72 max-w-[82vw] h-full border-r shadow-2xl ${
+              drawerExiting ? 'animate-drawer-out' : 'animate-drawer-in'
+            }`}
             style={{
               backgroundColor: 'var(--theme-surface-alt)',
               borderColor: 'var(--theme-border)',
@@ -498,4 +527,4 @@ export function Sidebar({
       )}
     </>
   );
-}
+});

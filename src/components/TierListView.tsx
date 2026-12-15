@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpDown,
@@ -49,7 +49,7 @@ export function getTierColorClasses(tier: TierRank): string {
   }
 }
 
-export function TierListView({
+export const TierListView = memo(function TierListView({
   game,
   liveCatalog,
   activeProvider,
@@ -144,18 +144,21 @@ export function TierListView({
   const effectivePageSize = showAll ? Math.max(1, rows.length) : PAGE_SIZE;
   const totalPages = Math.max(1, Math.ceil(rows.length / effectivePageSize));
   const safePage = Math.min(page, totalPages);
-  const paginatedRows = showAll
-    ? rows
-    : rows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+  const paginatedRows = useMemo(
+    () => (showAll ? rows : rows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE)),
+    [showAll, rows, safePage]
+  );
 
-  const toggleSort = (key: SortKey) => {
-    if (sortBy === key) {
-      setSortAsc((prev) => !prev);
-    } else {
-      setSortBy(key);
+  const toggleSort = useCallback((key: SortKey) => {
+    setSortBy((prevKey) => {
+      if (prevKey === key) {
+        setSortAsc((prevAsc) => !prevAsc);
+        return prevKey;
+      }
       setSortAsc(false);
-    }
-  };
+      return key;
+    });
+  }, []);
 
   const tierDistribution = useMemo(() => {
     const counts: Record<TierRank, number> = {
@@ -581,4 +584,4 @@ export function TierListView({
       </div>
     </div>
   );
-}
+});

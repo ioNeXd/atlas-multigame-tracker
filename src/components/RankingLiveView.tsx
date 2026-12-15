@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { Check, Copy, ExternalLink, Info, Loader2, Radio, Trophy, Tv, Users } from 'lucide-react';
 import { fetchGameLeaderboard } from '../lib/gameRegistry';
 import type { GameAdapter, LeaderboardEntryInfo, LiveGameCatalog } from '../lib/types';
@@ -30,7 +30,7 @@ const REGIONS_BY_GAME: Record<string, ReadonlyArray<{ id: string; label: string 
   ],
 };
 
-export function RankingLiveView({
+export const RankingLiveView = memo(function RankingLiveView({
   game,
   liveCatalog,
   ddragonVersion,
@@ -86,6 +86,11 @@ export function RankingLiveView({
     }
   };
 
+  const hasScoreCol = useMemo(
+    () => lbEntries.some((e) => e.lpOrRating || typeof e.winRate === 'number'),
+    [lbEntries]
+  );
+
   const team0Label = isLol ? 'Equipe Azul' : 'Mão Âmbar';
   const team1Label = isLol ? 'Equipe Vermelha' : 'Olho Safira';
   const team0Color = isLol ? 'text-sky-500' : 'text-amber-500';
@@ -134,7 +139,7 @@ export function RankingLiveView({
 
       {/* TAB 1: OFFICIAL RANKS + REGIONAL LEADERBOARD */}
       {subTab === 'leaderboard' && (
-        <div className="space-y-5">
+        <div className="space-y-5 animate-tab-panel-in">
           {officialRanks.length > 0 && (
             <section className="surface-card rounded-xl border p-5 space-y-3">
               <div>
@@ -226,7 +231,7 @@ export function RankingLiveView({
                     <tr>
                       <th className="px-5 py-3 font-medium w-16">Rank</th>
                       <th className="px-3 py-3 font-medium">Jogador</th>
-                      {lbEntries.some((e) => e.lpOrRating || typeof e.winRate === 'number') && (
+                      {hasScoreCol && (
                         <th className="px-3 py-3 font-medium">Pontuação & WR</th>
                       )}
                       <th className="px-3 py-3 font-medium">
@@ -241,9 +246,6 @@ export function RankingLiveView({
                         ? String(entry.accountId)
                         : entry.accountName;
                       const canInspect = Boolean(onInspectPlayer && playerTargetId);
-                      const hasScoreCol = lbEntries.some(
-                        (e) => e.lpOrRating || typeof e.winRate === 'number'
-                      );
 
                       return (
                         <tr
@@ -344,7 +346,7 @@ export function RankingLiveView({
 
       {/* TAB 2: LIVE ACTIVE MATCHES */}
       {subTab === 'active' && (
-        <section className="space-y-4">
+        <section className="space-y-4 animate-tab-panel-in">
           {/* Transparent Origin Disclosure + Direct Watch Links */}
           <div className="surface-card rounded-xl border p-5 space-y-3">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -594,4 +596,4 @@ export function RankingLiveView({
       )}
     </div>
   );
-}
+});

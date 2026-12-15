@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -78,7 +78,7 @@ function defaultRegionForGame(gameId: string): string {
   return gameId === 'lol' ? 'BR1' : 'SA-East';
 }
 
-export function AccountModal({
+export const AccountModal = memo(function AccountModal({
   open,
   onClose,
   onFinishAndSync,
@@ -180,12 +180,30 @@ export function AccountModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, handleCloseWithSync]);
 
+  const [rendered, setRendered] = useState(open);
+  const [exiting, setExiting] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      setExiting(false);
+      return;
+    }
+    if (!rendered) return;
+    setExiting(true);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setExiting(false);
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
+
   const profileSummaries = useMemo(
     () => profiles.map((p) => ({ group: p, stats: computeProfileSummary(p, games) })),
     [profiles, games]
   );
 
-  if (!open) return null;
+  if (!rendered) return null;
 
   const selectedGame = games.find((g) => g.id === gameId) ?? games[0];
 
@@ -346,12 +364,23 @@ export function AccountModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs"
+      className={`fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs ${
+        exiting ? 'animate-modal-backdrop-out pointer-events-none' : 'animate-modal-backdrop-in'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-labelledby="account-modal-title"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !exiting) {
+          handleCloseWithSync();
+        }
+      }}
     >
-      <div className="surface-card w-full max-w-2xl rounded-2xl border shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
+      <div
+        className={`surface-card w-full max-w-2xl rounded-2xl border shadow-2xl overflow-hidden max-h-[92vh] flex flex-col ${
+          exiting ? 'animate-modal-panel-out' : 'animate-modal-panel-in'
+        }`}
+      >
         {/* Header */}
         <div className="px-6 py-4 border-b border-[var(--theme-border)] flex items-center justify-between gap-4 shrink-0">
           <div>
@@ -1002,4 +1031,4 @@ export function AccountModal({
       </div>
     </div>
   );
-}
+});

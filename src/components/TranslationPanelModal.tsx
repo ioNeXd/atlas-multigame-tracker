@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -40,7 +40,7 @@ const SECTION_LABELS: Record<TranslationSection, { en: string; pt: string }> = {
   translations: { en: 'Translation Studio', pt: 'Painel de Traduções' },
 };
 
-export function TranslationPanelModal({ open, onClose }: TranslationPanelModalProps) {
+export const TranslationPanelModal = memo(function TranslationPanelModal({ open, onClose }: TranslationPanelModalProps) {
   const {
     localeCode,
     locales,
@@ -71,8 +71,28 @@ export function TranslationPanelModal({ open, onClose }: TranslationPanelModalPr
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const [rendered, setRendered] = useState(open);
+  const [exiting, setExiting] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setRendered(true);
+      setExiting(false);
+      return;
+    }
+    if (!rendered) return;
+    setExiting(true);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setExiting(false);
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
+
+  const deferredSearch = useDeferredValue(search);
+
   const filteredKeys = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return TRANSLATION_KEYS.filter((key) => {
       if (sectionFilter !== 'all' && getTranslationKeySection(key) !== sectionFilter) {
         return false;
@@ -88,7 +108,7 @@ export function TranslationPanelModal({ open, onClose }: TranslationPanelModalPr
         draftVal.includes(q)
       );
     });
-  }, [search, sectionFilter, customDraft]);
+  }, [deferredSearch, sectionFilter, customDraft]);
 
   const customizedCount = useMemo(
     () =>
@@ -99,7 +119,7 @@ export function TranslationPanelModal({ open, onClose }: TranslationPanelModalPr
     [customDraft]
   );
 
-  if (!open) return null;
+  if (!rendered) return null;
 
   const handleCopyTs = async () => {
     const source = generateLocaleFileSource(
@@ -191,12 +211,23 @@ export function TranslationPanelModal({ open, onClose }: TranslationPanelModalPr
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-xs"
+      className={`fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-xs ${
+        exiting ? 'animate-modal-backdrop-out pointer-events-none' : 'animate-modal-backdrop-in'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-labelledby="translation-studio-title"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !exiting) {
+          onClose();
+        }
+      }}
     >
-      <div className="surface-card w-full max-w-6xl rounded-2xl border shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
+      <div
+        className={`surface-card w-full max-w-6xl rounded-2xl border shadow-2xl overflow-hidden max-h-[92vh] flex flex-col ${
+          exiting ? 'animate-modal-panel-out' : 'animate-modal-panel-in'
+        }`}
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-[var(--theme-border)] flex items-start justify-between gap-4 shrink-0">
           <div className="space-y-1 min-w-0">
@@ -412,7 +443,7 @@ export function TranslationPanelModal({ open, onClose }: TranslationPanelModalPr
               {filteredKeys.map((key) => {
                 const draftVal = customDraft[key] ?? '';
                 return (
-                  <tr key={key} className="hover:bg-slate-500/5 align-top">
+                  <tr key={key} className="cv-row hover:bg-slate-500/5 align-top">
                     <td className="py-2.5 px-4 font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 break-all">
                       {key}
                     </td>
@@ -455,4 +486,4 @@ export function TranslationPanelModal({ open, onClose }: TranslationPanelModalPr
       </div>
     </div>
   );
-}
+});

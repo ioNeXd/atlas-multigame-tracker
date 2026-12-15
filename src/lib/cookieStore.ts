@@ -1,3 +1,4 @@
+import { normalizeProviderId } from './analytics';
 import type {
   CookieProfile,
   LinkedAccount,
@@ -21,8 +22,8 @@ export function createDefaultProfile(): CookieProfile {
     themeMode: 'dark',
     linkedAccounts: [],
     preferredApis: {
-      lol: 'riot-ddragon',
-      deadlock: 'deadlock-api',
+      lol: 'riot_ddragon',
+      deadlock: 'deadlock_api',
     },
     profiles: [],
     activeProfileId: undefined,
@@ -66,10 +67,14 @@ export function normalizeCookieProfile(raw?: Partial<CookieProfile> | null): Coo
   if (!raw || typeof raw !== 'object') return defaults;
 
   const themeMode: 'dark' | 'light' = raw.themeMode === 'light' ? 'light' : 'dark';
-  const preferredApis: Record<string, string> = {
+  const rawPreferred: Record<string, string> = {
     ...defaults.preferredApis,
     ...(raw.preferredApis && typeof raw.preferredApis === 'object' ? raw.preferredApis : {}),
   };
+  const preferredApis: Record<string, string> = {};
+  for (const [gId, pId] of Object.entries(rawPreferred)) {
+    preferredApis[gId] = normalizeProviderId(pId, gId);
+  }
 
   let profiles: PlayerProfileGroup[] = [];
 

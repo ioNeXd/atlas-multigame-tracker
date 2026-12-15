@@ -11,6 +11,7 @@ import {
   isSyntheticSteamDisplayName,
   normalizeDeadlockAccountId,
   normalizeLolRegionToOpgg,
+  normalizeProviderId,
   opggRegionToRiotCode,
   parseLolPlayerQuery,
   parseOpggChampionMetaDetail,
@@ -21,6 +22,7 @@ import {
   parseSteamCommunityProfileXml,
   projectDeadlockObjectivePosition,
   resolvePreferredDisplayName,
+  shouldCacheDeadlockCatalog,
   steamAccountIdToProfileUrl,
   type OpggChampMetaPayloadRaw,
   type OpggRegionCode,
@@ -88,7 +90,11 @@ function withInFlight<T>(key: string, factory: () => Promise<T>): Promise<T> {
   return coalesceInFlight(engineInFlight, key, factory) as Promise<T>;
 }
 
-async function safeFetchJson(urlStr: string, timeoutMs = 8000): Promise<unknown> {
+async function safeFetchJson(
+  urlStr: string,
+  timeoutMs = 8000,
+  retries = 1
+): Promise<unknown> {
   const parsed = new URL(urlStr);
   if (parsed.protocol !== 'https:' || !ALLOWED_EXTERNAL_HOSTS.has(parsed.hostname)) {
     throw new Error('Blocked external host');
@@ -96,23 +102,43 @@ async function safeFetchJson(urlStr: string, timeoutMs = 8000): Promise<unknown>
   if (IS_BROWSER && !isBrowserCorsHost(parsed.hostname)) {
     throw new Error('Skipped non-CORS host in static browser mode');
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const headers: Record<string, string> = IS_BROWSER
-      ? { Accept: 'application/json' }
-      : { Accept: 'application/json', 'User-Agent': 'Atlas-OpenStats/2.0' };
-    const res = await fetch(parsed.toString(), {
-      signal: controller.signal,
-      headers,
-    });
-    if (!res.ok) {
-      throw new Error(`Upstream HTTP ${res.status}`);
+  const effectiveTimeoutMs = IS_BROWSER ? Math.max(timeoutMs, 11000) : timeoutMs;
+  const maxAttempts = Math.max(1, retries + 1);
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
+    try {
+      const headers: Record<string, string> = IS_BROWSER
+        ? { Accept: 'application/json' }
+        : { Accept: 'application/json', 'User-Agent': 'Atlas-OpenStats/2.0' };
+      const res = await fetch(parsed.toString(), {
+        signal: controller.signal,
+        headers,
+      });
+      if (!res.ok) {
+        const retryable = res.status === 429 || res.status >= 500;
+        if (retryable && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 350 * attempt));
+          continue;
+        }
+        throw new Error(`Upstream HTTP ${res.status}`);
+      }
+      return await res.json();
+    } catch (err) {
+      lastError = err;
+      const isHttp4xx =
+        err instanceof Error && /^Upstream HTTP 4\d\d$/.test(err.message) && !err.message.includes('429');
+      if (isHttp4xx || attempt >= maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 350 * attempt));
+    } finally {
+      clearTimeout(timer);
     }
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
   }
+  throw lastError instanceof Error ? lastError : new Error('Request failed');
 }
 
 /** Strips HTML, SVG blocks, Valve template tokens ({s:...}), and BBCode safely into clean plain text */
@@ -363,7 +389,7 @@ export async function getLolCatalog(
   forceRefresh = false,
   providerId = 'riot_ddragon'
 ): Promise<LiveGameCatalog> {
-  const normalizedProvider = String(providerId || 'riot_ddragon').trim() || 'riot_ddragon';
+  const normalizedProvider = normalizeProviderId(providerId, 'lol');
   const catalogCacheKey = `lol:catalog:${normalizedProvider}`;
   if (forceRefresh) {
     apiCache.delete(catalogCacheKey);
@@ -1970,7 +1996,7 @@ export async function getDeadlockCatalog(
   forceRefresh = false,
   providerId = 'deadlock_api'
 ): Promise<LiveGameCatalog> {
-  const normalizedProvider = String(providerId || 'deadlock_api').trim() || 'deadlock_api';
+  const normalizedProvider = normalizeProviderId(providerId, 'deadlock');
   const catalogCacheKey = `deadlock:catalog:${normalizedProvider}`;
   if (forceRefresh) {
     apiCache.delete(catalogCacheKey);
@@ -1990,47 +2016,65 @@ export async function getDeadlockCatalog(
           ? '?min_average_badge=60'
           : '';
 
-    // Cache the 11 provider-invariant static/news/map/rank endpoints across all Deadlock providers
+    // Cache the provider-invariant static/news/map/rank endpoints across all Deadlock providers
     // so switching providers only fetches the 4 badge-filtered analytics slices.
+    // Uses /assets/items/by-type/upgrade (2.0 MB vs 6.6 MB full dump) and ?only_active=true (980 KB)
+    // so static browser mode loads 60%+ faster and never times out on home connections.
     const staticBundleKey = 'deadlock:static-bundle';
     const cachedStaticBundle = !forceRefresh
       ? getCached<PromiseSettledResult<unknown>[]>(staticBundleKey)
       : null;
 
+    const assetTimeoutMs = IS_BROWSER ? 18000 : 10000;
     const staticBundlePromise = cachedStaticBundle
       ? Promise.resolve(cachedStaticBundle)
       : Promise.allSettled([
-          safeFetchJson('https://api.deadlock-api.com/v1/assets/heroes?language=brazilian', 9000),
-          safeFetchJson('https://api.deadlock-api.com/v1/assets/items?language=brazilian', 9000),
-          safeFetchJson('https://api.deadlock-api.com/v1/assets/map', 7000),
-          safeFetchJson('https://api.deadlock-api.com/v1/patches', 7000),
-          safeFetchJson('https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=1422450&count=16', 7000),
+          safeFetchJson(
+            'https://api.deadlock-api.com/v1/assets/heroes?only_active=true&language=brazilian',
+            assetTimeoutMs
+          ),
+          safeFetchJson(
+            'https://api.deadlock-api.com/v1/assets/items/by-type/upgrade?language=brazilian',
+            assetTimeoutMs
+          ),
+          safeFetchJson('https://api.deadlock-api.com/v1/assets/map', 9000),
+          safeFetchJson('https://api.deadlock-api.com/v1/patches', 9000),
+          safeFetchJson('https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=1422450&count=16', 7000, 0),
           safeFetchJson(
             'https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=1422450&count=25&feeds=steam_community_announcements',
-            7500
+            7500,
+            0
           ),
-          safeFetchJson('https://store.steampowered.com/api/appdetails?appids=1422450', 7000),
-          safeFetchJson('https://api.deadlock-api.com/v1/matches/recently-fetched', 7000),
-          safeFetchJson('https://api.deadlock-api.com/v1/assets/ranks', 7000),
-          safeFetchJson('https://api.deadlock-api.com/v1/leaderboard/SAmerica', 7000),
-          safeFetchJson('https://api.deadlock-api.com/v1/matches/active', 7000),
+          safeFetchJson('https://store.steampowered.com/api/appdetails?appids=1422450', 7000, 0),
+          IS_BROWSER
+            ? Promise.resolve([])
+            : safeFetchJson('https://api.deadlock-api.com/v1/matches/recently-fetched', 8000),
+          safeFetchJson('https://api.deadlock-api.com/v1/assets/ranks', 9000),
+          safeFetchJson('https://api.deadlock-api.com/v1/leaderboard/SAmerica', 9000),
+          safeFetchJson('https://api.deadlock-api.com/v1/matches/active', 9000),
         ]).then((res) => {
-          setCached(staticBundleKey, res, 15 * 60 * 1000);
+          const heroesOk =
+            res[0]?.status === 'fulfilled' && Array.isArray(res[0].value) && res[0].value.length > 0;
+          const itemsOk =
+            res[1]?.status === 'fulfilled' && Array.isArray(res[1].value) && res[1].value.length > 0;
+          if (shouldCacheDeadlockCatalog(heroesOk ? 1 : 0, itemsOk ? 1 : 0)) {
+            setCached(staticBundleKey, res, 15 * 60 * 1000);
+          }
           return res;
         });
 
     const [staticResults, analyticsResults] = await Promise.all([
       staticBundlePromise,
       Promise.allSettled([
-        safeFetchJson(`https://api.deadlock-api.com/v1/analytics/hero-stats${badgeFilterQuery}`, 9000),
-        safeFetchJson(`https://api.deadlock-api.com/v1/analytics/item-stats${badgeFilterQuery}`, 9000),
+        safeFetchJson(`https://api.deadlock-api.com/v1/analytics/hero-stats${badgeFilterQuery}`, 12000),
+        safeFetchJson(`https://api.deadlock-api.com/v1/analytics/item-stats${badgeFilterQuery}`, 12000),
         safeFetchJson(
           `https://api.deadlock-api.com/v1/analytics/hero-counter-stats${badgeFilterQuery}`,
-          9000
+          12000
         ),
         safeFetchJson(
           `https://api.deadlock-api.com/v1/analytics/hero-synergy-stats${badgeFilterQuery}`,
-          9000
+          12000
         ),
       ]),
     ]);
@@ -3239,6 +3283,21 @@ export async function getDeadlockCatalog(
       .replace(/^(?:Patch|Minor Update|Major Update)\s*[-–—:]?\s*/i, '')
       .trim() || 'Build Atual';
 
+  // In 100% static browser mode Steam News API is CORS-restricted, so derive official news cards from real /v1/patches
+  if (news.length === 0 && patches.length > 0) {
+    for (const p of patches.slice(0, 8)) {
+      news.push({
+        id: `dl-patch-news-${p.id}`,
+        title: p.version,
+        category: 'Changelog Oficial Valve',
+        dateLabel: p.dateLabel,
+        summary: p.headline,
+        readTime: `${p.highlights.length || 1} ajustes`,
+        url: p.url,
+      });
+    }
+  }
+
   const catalog: LiveGameCatalog = {
     gameId: 'deadlock',
     sourceMode: heroes.length > 0 ? 'live' : 'snapshot',
@@ -3261,14 +3320,18 @@ export async function getDeadlockCatalog(
     activeMatches,
   };
 
-  setCached('deadlock:rawCounters', countersByHero, 20 * 60 * 1000);
-  setCached('deadlock:rawSynergies', synergiesByHero, 20 * 60 * 1000);
-  setCached('deadlock:rawHeroes', heroById, 20 * 60 * 1000);
-  setCached('deadlock:heroStatsRaw', heroStatById, 20 * 60 * 1000);
-  setCached('deadlock:weaponItems', weaponItemByClass, 20 * 60 * 1000);
-  setCached('deadlock:upgradeItems', upgradeItemById, 20 * 60 * 1000);
-  setCached('deadlock:ranks', officialRanks, 60 * 60 * 1000);
-  setCached(catalogCacheKey, catalog, 15 * 60 * 1000);
+  if (shouldCacheDeadlockCatalog(heroes.length, items.length)) {
+    setCached('deadlock:rawCounters', countersByHero, 20 * 60 * 1000);
+    setCached('deadlock:rawSynergies', synergiesByHero, 20 * 60 * 1000);
+    setCached('deadlock:rawHeroes', heroById, 20 * 60 * 1000);
+    setCached('deadlock:heroStatsRaw', heroStatById, 20 * 60 * 1000);
+    if (weaponItemByClass.size > 0) {
+      setCached('deadlock:weaponItems', weaponItemByClass, 20 * 60 * 1000);
+    }
+    setCached('deadlock:upgradeItems', upgradeItemById, 20 * 60 * 1000);
+    setCached('deadlock:ranks', officialRanks, 60 * 60 * 1000);
+    setCached(catalogCacheKey, catalog, 15 * 60 * 1000);
+  }
   return catalog;
   });
 }
@@ -3979,17 +4042,18 @@ export async function getDeadlockHeroDetail(rawIdInput: string | number): Promis
 
 
 export async function getLolLiveSync(provider = 'riot_ddragon'): Promise<LiveSyncResult> {
+  const normalizedProvider = normalizeProviderId(provider, 'lol');
   try {
-    const catalog = await getLolCatalog();
+    const catalog = await getLolCatalog(false, normalizedProvider);
     return {
       gameId: 'lol',
-      provider,
+      provider: normalizedProvider,
       sourceMode: catalog.sourceMode,
       patch: catalog.patch,
       fullVersion: catalog.fullVersion,
       entityCount: catalog.heroes.length,
       endpoint:
-        provider === 'community_dragon'
+        normalizedProvider === 'community_dragon'
           ? 'raw.communitydragon.org + Data Dragon'
           : catalog.endpoint,
       syncedAt: catalog.syncedAt,
@@ -3998,7 +4062,7 @@ export async function getLolLiveSync(provider = 'riot_ddragon'): Promise<LiveSyn
   } catch {
     return {
       gameId: 'lol',
-      provider,
+      provider: normalizedProvider,
       sourceMode: 'snapshot',
       patch: '26.24',
       fullVersion: '16.24.1',
@@ -4010,11 +4074,12 @@ export async function getLolLiveSync(provider = 'riot_ddragon'): Promise<LiveSyn
 }
 
 export async function getDeadlockLiveSync(provider = 'deadlock_api'): Promise<LiveSyncResult> {
+  const normalizedProvider = normalizeProviderId(provider, 'deadlock');
   try {
-    const catalog = await getDeadlockCatalog();
+    const catalog = await getDeadlockCatalog(false, normalizedProvider);
     return {
       gameId: 'deadlock',
-      provider,
+      provider: normalizedProvider,
       sourceMode: catalog.sourceMode,
       patch: catalog.patch,
       fullVersion: catalog.fullVersion,
@@ -4028,7 +4093,7 @@ export async function getDeadlockLiveSync(provider = 'deadlock_api'): Promise<Li
   } catch {
     return {
       gameId: 'deadlock',
-      provider,
+      provider: normalizedProvider,
       sourceMode: 'snapshot',
       patch: 'Atual',
       fullVersion: 'AppID 1422450',
@@ -4555,7 +4620,7 @@ export async function getDeadlockPlayerProfile(
     throw new ApiEngineError(400, 'Account ID inválido para Deadlock. Informe um Steam3 ou Steam64 válido.');
   }
 
-  const effectiveProvider = meta?.provider || 'deadlock_api';
+  const effectiveProvider = normalizeProviderId(meta?.provider, 'deadlock');
   const rawNameParam = String(meta?.name || '').trim().slice(0, 64);
   // Ignore synthetic placeholders like "Steam #795611887" or raw numeric IDs so real Steam persona names ALWAYS win
   const cleanNameParam = isSyntheticSteamDisplayName(rawNameParam) ? '' : rawNameParam;
@@ -4576,6 +4641,8 @@ export async function getDeadlockPlayerProfile(
     };
   }
 
+  let heroStatsFailed = false;
+  let matchHistoryFailed = false;
   const [
     catalog,
     heroStatsRaw,
@@ -4586,13 +4653,26 @@ export async function getDeadlockPlayerProfile(
     enemyStatsRaw,
   ] = await Promise.all([
     getDeadlockCatalog(false, effectiveProvider),
-    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/hero-stats`).catch(() => []),
-    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/match-history`).catch(() => []),
-    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/rank`, 5000).catch(() => null),
-    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/region`, 5000).catch(() => null),
-    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/mate-stats`, 5000).catch(() => []),
-    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/enemy-stats`, 5000).catch(() => []),
+    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/hero-stats`, 14000).catch(() => {
+      heroStatsFailed = true;
+      return [];
+    }),
+    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/match-history`, 14000).catch(() => {
+      matchHistoryFailed = true;
+      return [];
+    }),
+    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/rank`, 9000).catch(() => null),
+    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/region`, 9000).catch(() => null),
+    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/mate-stats`, 9000).catch(() => []),
+    safeFetchJson(`https://api.deadlock-api.com/v1/players/${rawId}/enemy-stats`, 9000).catch(() => []),
   ]);
+
+  if (heroStatsFailed && matchHistoryFailed) {
+    throw new ApiEngineError(
+      502,
+      'A Deadlock API demorou para responder. Tente sincronizar novamente em instantes.'
+    );
+  }
 
   const heroStats = Array.isArray(heroStatsRaw)
     ? (heroStatsRaw as Array<{
@@ -5656,7 +5736,7 @@ export async function getLolPlayerProfile(
     throw new ApiEngineError(400, 'Informe um Riot ID válido (ex: frostty#last ou Nome#BR1).');
   }
 
-  const effectiveProvider = opts?.provider || 'riot_ddragon';
+  const effectiveProvider = normalizeProviderId(opts?.provider, 'lol');
   const explicitOpgg = normalizeLolRegionToOpgg(opts?.region);
   const strictRegion = Boolean(explicitOpgg) || /^https?:\/\/(?:www\.)?op\.gg\//i.test(decoded);
   const effectiveTag = parsed.hasExplicitTag

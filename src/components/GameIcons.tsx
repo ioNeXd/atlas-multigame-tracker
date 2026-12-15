@@ -1,3 +1,5 @@
+import { memo } from 'react';
+
 interface GameIconProps {
   gameId: string;
   shortName: string;
@@ -9,7 +11,7 @@ interface GameIconProps {
  * High-contrast vector game launcher emblems for Sidebar & Hub cards.
  * Uses pure crisp SVG geometry so icons remain razor-sharp at any DPI and never fail to load.
  */
-export function GameIcon({
+export const GameIcon = memo(function GameIcon({
   gameId,
   shortName,
   accentColor,
@@ -96,4 +98,4 @@ export function GameIcon({
       {shortName.slice(0, 2).toUpperCase()}
     </span>
   );
-}
+});
