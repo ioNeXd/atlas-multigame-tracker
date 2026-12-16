@@ -1271,17 +1271,20 @@ export async function fetchLiveGameCatalog(
 
 export async function fetchLiveHeroDetail(
   gameId: string,
-  heroKeyOrId: string
+  heroKeyOrId: string,
+  provider?: string
 ): Promise<LiveHeroDetail | null> {
-  const key = `${gameId}:${heroKeyOrId.toLowerCase()}`;
+  const effectiveProvider = normalizeProviderId(provider, gameId);
+  const key = `${gameId}:${effectiveProvider}:${heroKeyOrId.toLowerCase()}`;
   const cached = heroDetailClientCache.get(key);
   if (cached) {
     return cached;
   }
 
   return coalesceInFlight(heroDetailInFlight, key, async () => {
+    const qs = effectiveProvider ? `?provider=${encodeURIComponent(effectiveProvider)}` : '';
     const backendData = await fetchBackendJson<LiveHeroDetail>(
-      `/api/games/${encodeURIComponent(gameId)}/hero/${encodeURIComponent(heroKeyOrId)}`
+      `/api/games/${encodeURIComponent(gameId)}/hero/${encodeURIComponent(heroKeyOrId)}${qs}`
     );
     if (backendData) {
       heroDetailClientCache.set(key, backendData, 10 * 60 * 1000);
@@ -1292,9 +1295,9 @@ export async function fetchLiveHeroDetail(
       const engine = await loadStaticEngine();
       const staticData =
         gameId === 'lol'
-          ? await engine.getLolHeroDetail(heroKeyOrId)
+          ? await engine.getLolHeroDetail(heroKeyOrId, effectiveProvider)
           : gameId === 'deadlock'
-            ? await engine.getDeadlockHeroDetail(heroKeyOrId)
+            ? await engine.getDeadlockHeroDetail(heroKeyOrId, effectiveProvider)
             : null;
       if (staticData) {
         heroDetailClientCache.set(key, staticData, 10 * 60 * 1000);

@@ -38,6 +38,7 @@ const SECTION_LABELS: Record<TranslationSection, { en: string; pt: string }> = {
   map: { en: 'Tactical Board & HUD', pt: 'Quadro Tático & HUD' },
   accounts: { en: 'Accounts & Profiles', pt: 'Contas & Perfis' },
   translations: { en: 'Translation Studio', pt: 'Painel de Traduções' },
+  diagnostics: { en: 'API Diagnostics', pt: 'Diagnóstico de APIs' },
 };
 
 export const TranslationPanelModal = memo(function TranslationPanelModal({ open, onClose }: TranslationPanelModalProps) {

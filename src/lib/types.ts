@@ -167,6 +167,18 @@ export interface LiveAbilityUpgradeTier {
   changes: string[];
 }
 
+export type AbilityShape =
+  | 'area'
+  | 'target-aoe'
+  | 'line'
+  | 'global-line'
+  | 'global-target'
+  | 'dash'
+  | 'cone'
+  | 'ring'
+  | 'wall'
+  | 'tether';
+
 export interface LiveAbilityInfo {
   key: string; // Passiva, Q, W, E, R or 1, 2, 3, 4
   name: string;
@@ -176,6 +188,17 @@ export interface LiveAbilityInfo {
   range?: string;
   rangeNumeric?: number;
   rangeUnit?: 'units' | 'meters';
+  isGlobalRange?: boolean;
+  /** Secondary gameplay dimension in same unit (impact/tether AoE radius at landing point, wall width, tether break radius, or inner ring radius) */
+  secondaryRadius?: number;
+  /** Compact secondary badge label (e.g. "9m área", "8m muro", "28m quebra", "220–425 un.") */
+  secondaryLabel?: string;
+  /** True projectile/beam width in units or meters for proportional line/global-line rendering */
+  widthNumeric?: number;
+  /** True cone spread angle in degrees (e.g. 30 for MF R, 60 for Jhin R, 115 for Warden R) */
+  coneAngleDeg?: number;
+  /** Official tactical shape derived from live API properties + verified hero mechanics */
+  officialShape?: AbilityShape;
   videoUrl?: string;
   summary: string;
   stats?: LiveAbilityStat[];

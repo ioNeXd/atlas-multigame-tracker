@@ -8,7 +8,8 @@ export type TranslationSection =
   | 'game'
   | 'map'
   | 'accounts'
-  | 'translations';
+  | 'translations'
+  | 'diagnostics';
 
 export interface TranslationDictionary {
   // Navigation & Topbar
@@ -19,6 +20,7 @@ export interface TranslationDictionary {
   'nav.expandSidebar': string;
   'nav.language': string;
   'nav.translations': string;
+  'nav.apiStatus': string;
   'nav.footerCopy': string;
   'nav.footerSync': string;
 
@@ -167,6 +169,31 @@ export interface TranslationDictionary {
   'translations.howToHelp': string;
   'translations.translatedProgress': string;
   'translations.resetDraft': string;
+
+  // Real-Time API Diagnostics Panel
+  'diagnostics.title': string;
+  'diagnostics.subtitle': string;
+  'diagnostics.kpiAvailability': string;
+  'diagnostics.kpiAvgLatency': string;
+  'diagnostics.kpiMode': string;
+  'diagnostics.kpiLastCheck': string;
+  'diagnostics.modeServer': string;
+  'diagnostics.modeStatic': string;
+  'diagnostics.autoOn': string;
+  'diagnostics.autoOff': string;
+  'diagnostics.checking': string;
+  'diagnostics.recheckNow': string;
+  'diagnostics.colService': string;
+  'diagnostics.colScope': string;
+  'diagnostics.colStatus': string;
+  'diagnostics.colHttp': string;
+  'diagnostics.colLatency': string;
+  'diagnostics.statusOperational': string;
+  'diagnostics.statusDegraded': string;
+  'diagnostics.statusFallback': string;
+  'diagnostics.statusOffline': string;
+  'diagnostics.errorFetch': string;
+  'diagnostics.footerNote': string;
 }
 
 export type TranslationKey = keyof TranslationDictionary;

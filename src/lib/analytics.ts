@@ -1,4 +1,5 @@
 import type {
+  AbilityShape,
   ApiProviderConfig,
   CatalogItem,
   GameAdapter,
@@ -25,6 +26,8 @@ import type {
   TierEntry,
   TierRank,
 } from './types';
+
+export type { AbilityShape };
 
 export function calculateKda(kills: number, deaths: number, assists: number): number {
   const safeKills = Math.max(0, kills);
@@ -1022,6 +1025,21 @@ export function normalizeDeadlockAccountId(input?: string): string | null {
   if (steam3BracketMatch?.[1]) {
     return steam3BracketMatch[1];
   }
+  // Extract Steam2 notation STEAM_X:Y:Z -> accountId32 = Z * 2 + Y
+  const steam2Match = clean.match(/^STEAM_[0-5]:([01]):(\d{1,10})$/i);
+  if (steam2Match?.[1] && steam2Match?.[2]) {
+    try {
+      const y = BigInt(steam2Match[1]);
+      const z = BigInt(steam2Match[2]);
+      const id32 = z * 2n + y;
+      if (id32 > 0n && id32 <= 4294967295n) {
+        return id32.toString();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
   clean = clean.replace(/^steam:/i, '').trim();
   if (/^\d{17}$/.test(clean)) {
     try {
@@ -1526,10 +1544,8 @@ export function getSupportedGamesSummary(
 }
 
 // =============================================================================
-// TACTICAL MAP ABILITY GEOMETRY CLASSIFIER (LINE / DASH / CONE / AREA)
+// TACTICAL MAP ABILITY GEOMETRY & DUAL-RANGE ENGINE (ALL 10 SHAPES)
 // =============================================================================
-
-export type AbilityShape = 'line' | 'dash' | 'cone' | 'area';
 
 export interface AbilityShapeMeta {
   shape: AbilityShape;
@@ -1547,86 +1563,147 @@ const CONE_PATTERN =
 const LINE_PATTERN =
   /\b(onda\s+s[ôo]nica|proj[ée]til|linha\s+reta|em\s+linha|dispar\w*|feixe|laser|flecha|lan[çc]a\s+um|lan[çc]a\s+uma|orbe|esfera|tiro|seta|dardo|gancho|corrente|atira\w*|arremessa\s+um|arremessa\s+uma|skillshot|projectile|missile|beam|bolt|pierc\w*|linear|straight|hook|chain|snipe\w*|spear|dagger|orb|sonic\s+wave)\b/i;
 
+const WALL_PATTERN =
+  /\b(muro|parede|barreira\s+de|portal\s+de\s+acelera|wall\s+of|time\s+wall|spectral\s+wall|wind\s+wall|ice\s+wall|divide\s+the\s+terrain)\b/i;
+
+const TETHER_PATTERN =
+  /\b(v[íi]nculo|corrente\s+que\s+liga|tether|leash|life\s+drain|drena\s+vida\s+enquanto|escape\s+radius)\b/i;
+
+const TARGET_AOE_PATTERN =
+  /\b(granada|bomba\s+que\s+explode|arremessa\s+uma?\s+armadilha|throw\s+a\s+grenade|throw\s+a\s+trap|throw\s+a\s+barrel|lan[çc]a\s+uma\s+bomba|no\s+local\s+alvo|at\s+target\s+location|targeted\s+location)\b/i;
+
 const AREA_PATTERN =
   /\b([áa]rea|zona|c[íi]rculo|explos\w*|ao\s+redor|em\s+volta|campo|domo|tempestade|nevoeiro|po[çc]a|radius|zone|aura|around|circle|aoe|field|storm|quake|dome|vortex|nova)\b/i;
 
 /**
  * Curated official ability geometry table for iconic League of Legends & Deadlock kits,
- * guaranteeing 100% accurate official shapes (e.g. Lee Sin Q = line, W = dash, E = area, R = line)
- * regardless of localized tooltip wording.
+ * guaranteeing 100% accurate official shapes regardless of localized tooltip wording.
  */
 const OFFICIAL_ABILITY_SHAPES: Record<string, Record<string, AbilityShape>> = {
   // League of Legends
   leesin: { q: 'line', w: 'dash', e: 'area', r: 'line' },
   ahri: { q: 'line', w: 'area', e: 'line', r: 'dash' },
-  lux: { q: 'line', w: 'line', e: 'area', r: 'line' },
-  caitlyn: { q: 'line', w: 'area', e: 'line', r: 'line' },
-  jinx: { q: 'area', w: 'line', e: 'area', r: 'line' },
-  ezreal: { q: 'line', w: 'line', e: 'dash', r: 'line' },
-  thresh: { q: 'line', w: 'area', e: 'line', r: 'area' },
-  yasuo: { q: 'line', w: 'line', e: 'dash', r: 'area' },
+  lux: { q: 'line', w: 'line', e: 'target-aoe', r: 'line' },
+  caitlyn: { q: 'line', w: 'target-aoe', e: 'line', r: 'line' },
+  jinx: { q: 'area', w: 'line', e: 'target-aoe', r: 'global-line' },
+  ezreal: { q: 'line', w: 'line', e: 'dash', r: 'global-line' },
+  thresh: { q: 'line', w: 'target-aoe', e: 'line', r: 'ring' },
+  yasuo: { q: 'line', w: 'wall', e: 'dash', r: 'target-aoe' },
   yone: { q: 'line', w: 'cone', e: 'dash', r: 'line' },
   zed: { q: 'line', w: 'dash', e: 'area', r: 'dash' },
-  syndra: { q: 'area', w: 'area', e: 'cone', r: 'line' },
-  orianna: { q: 'line', w: 'area', e: 'line', r: 'area' },
-  viktor: { q: 'line', w: 'area', e: 'line', r: 'area' },
-  xerath: { q: 'line', w: 'area', e: 'line', r: 'area' },
+  syndra: { q: 'target-aoe', w: 'target-aoe', e: 'cone', r: 'line' },
+  orianna: { q: 'target-aoe', w: 'area', e: 'line', r: 'area' },
+  viktor: { q: 'line', w: 'target-aoe', e: 'line', r: 'target-aoe' },
+  xerath: { q: 'line', w: 'target-aoe', e: 'line', r: 'target-aoe' },
   viego: { q: 'line', w: 'dash', e: 'area', r: 'dash' },
-  jarvaniv: { q: 'line', w: 'area', e: 'area', r: 'dash' },
-  darius: { q: 'area', w: 'area', e: 'cone', r: 'dash' },
+  jarvaniv: { q: 'line', w: 'area', e: 'target-aoe', r: 'dash' },
+  darius: { q: 'ring', w: 'area', e: 'cone', r: 'dash' },
+  lillia: { q: 'ring', w: 'dash', e: 'line', r: 'global-target' },
   garen: { q: 'area', w: 'area', e: 'area', r: 'area' },
   aatrox: { q: 'line', w: 'line', e: 'dash', r: 'area' },
   renekton: { q: 'area', w: 'area', e: 'dash', r: 'area' },
   camille: { q: 'area', w: 'cone', e: 'dash', r: 'dash' },
   irelia: { q: 'dash', w: 'line', e: 'line', r: 'line' },
   kaisa: { q: 'area', w: 'line', e: 'area', r: 'dash' },
-  ashe: { q: 'area', w: 'cone', e: 'line', r: 'line' },
-  missfortune: { q: 'line', w: 'area', e: 'area', r: 'cone' },
+  ashe: { q: 'area', w: 'cone', e: 'global-line', r: 'global-line' },
+  draven: { q: 'area', w: 'area', e: 'line', r: 'global-line' },
+  senna: { q: 'line', w: 'line', e: 'area', r: 'global-line' },
+  gangplank: { q: 'line', w: 'area', e: 'target-aoe', r: 'global-target' },
+  karthus: { q: 'target-aoe', w: 'wall', e: 'area', r: 'global-target' },
+  shen: { q: 'area', w: 'area', e: 'dash', r: 'global-target' },
+  soraka: { q: 'target-aoe', w: 'line', e: 'target-aoe', r: 'global-target' },
+  mel: { q: 'target-aoe', w: 'area', e: 'line', r: 'global-target' },
+  anivia: { q: 'line', w: 'wall', e: 'line', r: 'target-aoe' },
+  azir: { q: 'line', w: 'target-aoe', e: 'dash', r: 'wall' },
+  jayce: { q: 'line', w: 'area', e: 'wall', r: 'area' },
+  karma: { q: 'line', w: 'tether', e: 'area', r: 'area' },
+  leblanc: { q: 'line', w: 'dash', e: 'tether', r: 'area' },
+  morgana: { q: 'line', w: 'target-aoe', e: 'area', r: 'tether' },
+  fiddlesticks: { q: 'line', w: 'tether', e: 'target-aoe', r: 'dash' },
+  nocturne: { q: 'line', w: 'area', e: 'tether', r: 'dash' },
+  kled: { q: 'tether', w: 'area', e: 'dash', r: 'dash' },
+  veigar: { q: 'line', w: 'target-aoe', e: 'target-aoe', r: 'line' },
+  ziggs: { q: 'target-aoe', w: 'target-aoe', e: 'target-aoe', r: 'target-aoe' },
+  swain: { q: 'cone', w: 'target-aoe', e: 'line', r: 'area' },
+  pantheon: { q: 'line', w: 'dash', e: 'cone', r: 'target-aoe' },
+  galio: { q: 'target-aoe', w: 'area', e: 'dash', r: 'target-aoe' },
+  twistedfate: { q: 'cone', w: 'area', e: 'area', r: 'target-aoe' },
+  bard: { q: 'line', w: 'target-aoe', e: 'line', r: 'target-aoe' },
+  ryze: { q: 'line', w: 'line', e: 'line', r: 'target-aoe' },
+  jhin: { q: 'line', w: 'line', e: 'target-aoe', r: 'cone' },
+  briar: { q: 'dash', w: 'dash', e: 'cone', r: 'line' },
+  brand: { q: 'line', w: 'target-aoe', e: 'area', r: 'line' },
+  chogath: { q: 'target-aoe', w: 'cone', e: 'cone', r: 'area' },
+  gragas: { q: 'target-aoe', w: 'area', e: 'dash', r: 'target-aoe' },
+  missfortune: { q: 'line', w: 'area', e: 'target-aoe', r: 'cone' },
   nautilus: { q: 'line', w: 'area', e: 'area', r: 'line' },
-  leona: { q: 'area', w: 'area', e: 'line', r: 'area' },
+  leona: { q: 'area', w: 'area', e: 'line', r: 'target-aoe' },
   lulu: { q: 'line', w: 'area', e: 'area', r: 'area' },
-  morgana: { q: 'line', w: 'area', e: 'area', r: 'area' },
   blitzcrank: { q: 'line', w: 'area', e: 'area', r: 'area' },
-  pyke: { q: 'line', w: 'area', e: 'dash', r: 'area' },
-  graves: { q: 'line', w: 'area', e: 'dash', r: 'cone' },
+  pyke: { q: 'line', w: 'area', e: 'dash', r: 'target-aoe' },
+  graves: { q: 'line', w: 'target-aoe', e: 'dash', r: 'cone' },
   khazix: { q: 'area', w: 'line', e: 'dash', r: 'area' },
-  ekko: { q: 'line', w: 'area', e: 'dash', r: 'area' },
-  sylas: { q: 'line', w: 'dash', e: 'dash', r: 'line' },
+  ekko: { q: 'line', w: 'target-aoe', e: 'dash', r: 'area' },
+  sylas: { q: 'target-aoe', w: 'dash', e: 'dash', r: 'line' },
   akali: { q: 'cone', w: 'area', e: 'line', r: 'dash' },
   katarina: { q: 'line', w: 'area', e: 'dash', r: 'area' },
-  annie: { q: 'line', w: 'cone', e: 'area', r: 'area' },
-  cassiopeia: { q: 'area', w: 'area', e: 'line', r: 'cone' },
+  annie: { q: 'line', w: 'cone', e: 'area', r: 'target-aoe' },
+  cassiopeia: { q: 'target-aoe', w: 'target-aoe', e: 'line', r: 'cone' },
   mordekaiser: { q: 'line', w: 'area', e: 'line', r: 'area' },
   sett: { q: 'area', w: 'cone', e: 'area', r: 'dash' },
-  // Deadlock (keys 1, 2, 3, 4)
-  infernus: { '1': 'cone', '2': 'dash', '3': 'line', '4': 'area' },
+  malphite: { q: 'line', w: 'area', e: 'area', r: 'dash' },
+  zac: { q: 'line', w: 'area', e: 'dash', r: 'area' },
+  taliyah: { q: 'line', w: 'target-aoe', e: 'cone', r: 'line' },
+  smolder: { q: 'line', w: 'line', e: 'dash', r: 'line' },
+  zaahen: { q: 'area', w: 'line', e: 'dash', r: 'dash' },
+  // Deadlock (all 44 active heroes, keys 1..4)
   abrams: { '1': 'area', '2': 'dash', '3': 'area', '4': 'dash' },
-  haze: { '1': 'line', '2': 'area', '3': 'line', '4': 'area' },
-  wraith: { '1': 'line', '2': 'dash', '3': 'area', '4': 'line' },
-  seven: { '1': 'line', '2': 'area', '3': 'line', '4': 'area' },
-  vindicta: { '1': 'area', '2': 'dash', '3': 'line', '4': 'line' },
-  paradox: { '1': 'area', '2': 'line', '3': 'line', '4': 'line' },
-  lash: { '1': 'area', '2': 'dash', '3': 'cone', '4': 'area' },
+  apollo: { '1': 'target-aoe', '2': 'dash', '3': 'dash', '4': 'dash' },
+  baba: { '1': 'target-aoe', '2': 'area', '3': 'target-aoe', '4': 'cone' },
+  bebop: { '1': 'area', '2': 'target-aoe', '3': 'line', '4': 'line' },
+  billy: { '1': 'cone', '2': 'dash', '3': 'area', '4': 'tether' },
+  calico: { '1': 'target-aoe', '2': 'dash', '3': 'area', '4': 'area' },
+  celeste: { '1': 'cone', '2': 'area', '3': 'target-aoe', '4': 'line' },
+  deadmandanny: { '1': 'line', '2': 'area', '3': 'line', '4': 'dash' },
+  drifter: { '1': 'cone', '2': 'line', '3': 'area', '4': 'area' },
   dynamo: { '1': 'line', '2': 'dash', '3': 'area', '4': 'area' },
-  kelvin: { '1': 'area', '2': 'dash', '3': 'line', '4': 'area' },
-  pocket: { '1': 'cone', '2': 'dash', '3': 'area', '4': 'area' },
+  gravesdl: { '1': 'target-aoe', '2': 'wall', '3': 'area', '4': 'target-aoe' },
+  greytalon: { '1': 'line', '2': 'dash', '3': 'target-aoe', '4': 'global-target' },
+  grey_talon: { '1': 'line', '2': 'dash', '3': 'target-aoe', '4': 'global-target' },
+  haze: { '1': 'line', '2': 'area', '3': 'area', '4': 'area' },
+  holliday: { '1': 'target-aoe', '2': 'dash', '3': 'area', '4': 'tether' },
+  infernus: { '1': 'cone', '2': 'dash', '3': 'area', '4': 'area' },
+  ivy: { '1': 'target-aoe', '2': 'tether', '3': 'area', '4': 'dash' },
+  kelvin: { '1': 'target-aoe', '2': 'dash', '3': 'line', '4': 'target-aoe' },
+  geist: { '1': 'target-aoe', '2': 'tether', '3': 'cone', '4': 'tether' },
+  ladygeist: { '1': 'target-aoe', '2': 'tether', '3': 'cone', '4': 'tether' },
+  lash: { '1': 'dash', '2': 'dash', '3': 'cone', '4': 'target-aoe' },
+  mcginnis: { '1': 'target-aoe', '2': 'target-aoe', '3': 'wall', '4': 'target-aoe' },
+  mina: { '1': 'cone', '2': 'dash', '3': 'area', '4': 'cone' },
+  mirage: { '1': 'line', '2': 'dash', '3': 'area', '4': 'global-target' },
+  moandkrill: { '1': 'area', '2': 'area', '3': 'cone', '4': 'area' },
+  mokrill: { '1': 'area', '2': 'area', '3': 'cone', '4': 'area' },
+  nurseharrow: { '1': 'target-aoe', '2': 'target-aoe', '3': 'area', '4': 'cone' },
+  paige: { '1': 'line', '2': 'target-aoe', '3': 'target-aoe', '4': 'global-line' },
+  paradox: { '1': 'target-aoe', '2': 'wall', '3': 'line', '4': 'line' },
+  pocket: { '1': 'target-aoe', '2': 'line', '3': 'area', '4': 'area' },
+  ratking: { '1': 'target-aoe', '2': 'target-aoe', '3': 'area', '4': 'area' },
+  rem: { '1': 'target-aoe', '2': 'dash', '3': 'target-aoe', '4': 'target-aoe' },
+  seven: { '1': 'line', '2': 'target-aoe', '3': 'area', '4': 'ring' },
   shiv: { '1': 'line', '2': 'dash', '3': 'area', '4': 'dash' },
-  bebop: { '1': 'area', '2': 'area', '3': 'line', '4': 'line' },
-  geist: { '1': 'area', '2': 'line', '3': 'cone', '4': 'line' },
-  ladygeist: { '1': 'area', '2': 'line', '3': 'cone', '4': 'line' },
-  grey_talon: { '1': 'line', '2': 'dash', '3': 'area', '4': 'line' },
-  greytalon: { '1': 'line', '2': 'dash', '3': 'area', '4': 'line' },
-  mcginnis: { '1': 'area', '2': 'area', '3': 'line', '4': 'area' },
-  moandkrill: { '1': 'area', '2': 'dash', '3': 'cone', '4': 'area' },
-  mirage: { '1': 'dash', '2': 'line', '3': 'line', '4': 'dash' },
+  silver: { '1': 'area', '2': 'dash', '3': 'line', '4': 'area' },
+  sinclair: { '1': 'target-aoe', '2': 'target-aoe', '3': 'target-aoe', '4': 'line' },
+  solomon: { '1': 'target-aoe', '2': 'cone', '3': 'line', '4': 'target-aoe' },
+  thedoorman: { '1': 'target-aoe', '2': 'target-aoe', '3': 'line', '4': 'area' },
+  venator: { '1': 'target-aoe', '2': 'cone', '3': 'target-aoe', '4': 'area' },
+  victor: { '1': 'cone', '2': 'area', '3': 'area', '4': 'area' },
+  vindicta: { '1': 'target-aoe', '2': 'dash', '3': 'line', '4': 'global-line' },
+  violet: { '1': 'target-aoe', '2': 'cone', '3': 'tether', '4': 'area' },
+  viscous: { '1': 'target-aoe', '2': 'target-aoe', '3': 'target-aoe', '4': 'dash' },
+  vyper: { '1': 'line', '2': 'line', '3': 'dash', '4': 'target-aoe' },
+  warden: { '1': 'target-aoe', '2': 'area', '3': 'tether', '4': 'cone' },
+  wraith: { '1': 'target-aoe', '2': 'dash', '3': 'area', '4': 'target-aoe' },
   yamato: { '1': 'line', '2': 'dash', '3': 'cone', '4': 'area' },
-  warden: { '1': 'area', '2': 'area', '3': 'line', '4': 'cone' },
-  viscous: { '1': 'line', '2': 'area', '3': 'area', '4': 'dash' },
-  ivy: { '1': 'area', '2': 'line', '3': 'area', '4': 'dash' },
-  calico: { '1': 'cone', '2': 'dash', '3': 'area', '4': 'area' },
-  holliday: { '1': 'area', '2': 'dash', '3': 'line', '4': 'line' },
-  sinclair: { '1': 'line', '2': 'area', '3': 'line', '4': 'line' },
-  vyper: { '1': 'line', '2': 'line', '3': 'dash', '4': 'line' },
 };
 
 function normalizeHeroShapeKey(heroName: string): string {
@@ -1637,17 +1714,88 @@ function normalizeHeroShapeKey(heroName: string): string {
     .replace(/[^a-z0-9]/g, '');
 }
 
+function normalizeAbilitySlotKey(abilityKey: string): string {
+  const cleaned = abilityKey.trim().toLowerCase();
+  const digitMatch = cleaned.match(/^([1-4])\b/);
+  if (digitMatch) return digitMatch[1];
+  return cleaned;
+}
+
+/**
+ * Maps Deadlock numeric hero IDs, Valve `class_name`s (e.g. `hero_hornet`, `hero_orion`, `hero_mirage`),
+ * and PT-BR localized hero names (e.g. `Miragem`, `Garra Cinza`, `Paradoxa`, `Gina`, `Sete`) to our
+ * canonical English hero keys so all 44 heroes resolve identically across languages.
+ */
+const DEADLOCK_HERO_ALIAS_TO_CANONICAL: Record<string, string> = {
+  '1': 'infernus', heroinferno: 'infernus',
+  '2': 'seven', herogigawatt: 'seven', sete: 'seven',
+  '3': 'vindicta', herohornet: 'vindicta',
+  '4': 'ladygeist', heroghost: 'ladygeist', geist: 'ladygeist',
+  '6': 'abrams', heroatlas: 'abrams',
+  '7': 'wraith', herowraith: 'wraith', espectra: 'wraith',
+  '8': 'mcginnis', heroforge: 'mcginnis',
+  '10': 'paradox', herochrono: 'paradox', paradoxa: 'paradox',
+  '11': 'dynamo', herodynamo: 'dynamo', dinamo: 'dynamo',
+  '12': 'kelvin', herokelvin: 'kelvin',
+  '13': 'haze', herohaze: 'haze', bruma: 'haze',
+  '14': 'holliday', heroastro: 'holliday',
+  '15': 'bebop', herobebop: 'bebop',
+  '16': 'calico', heronano: 'calico',
+  '17': 'greytalon', heroorion: 'greytalon', garracinza: 'greytalon',
+  '18': 'moandkrill', herokrill: 'moandkrill', moekrill: 'moandkrill', mokrill: 'moandkrill',
+  '19': 'shiv', heroshiv: 'shiv', navalha: 'shiv',
+  '20': 'ivy', herotengu: 'ivy', hera: 'ivy',
+  '25': 'warden', herowarden: 'warden', guarda: 'warden',
+  '27': 'yamato', heroyamato: 'yamato',
+  '31': 'lash', herolash: 'lash', chico: 'lash',
+  '35': 'viscous', heroviscous: 'viscous', viscoso: 'viscous',
+  '50': 'pocket', herosynth: 'pocket', mala: 'pocket',
+  '52': 'mirage', heromirage: 'mirage', miragem: 'mirage',
+  '58': 'vyper', heroviper: 'vyper', vibora: 'vyper',
+  '60': 'sinclair', heromagician: 'sinclair',
+  '63': 'mina', herovampirebat: 'mina',
+  '64': 'drifter', herodrifter: 'drifter', andarilho: 'drifter',
+  '65': 'venator', heropriest: 'venator', venador: 'venator',
+  '66': 'victor', herofrank: 'victor',
+  '67': 'paige', herobookworm: 'paige', gina: 'paige',
+  '69': 'thedoorman', herodoorman: 'thedoorman', porteiro: 'thedoorman', doorman: 'thedoorman',
+  '72': 'billy', heropunkgoat: 'billy',
+  '76': 'graves', heronecro: 'graves', morticia: 'graves',
+  '77': 'apollo', herofencer: 'apollo',
+  '78': 'deadmandanny', herodeadpack: 'deadmandanny', dannydefunto: 'deadmandanny',
+  '79': 'rem', herofamiliar: 'rem',
+  '80': 'silver', herowerewolf: 'silver', prata: 'silver',
+  '81': 'celeste', herounicorn: 'celeste',
+  '84': 'ratking', heroratking: 'ratking', ratorei: 'ratking',
+  '85': 'solomon', herochessmaster: 'solomon', salomao: 'solomon',
+  '86': 'violet', heroartist: 'violet', violeta: 'violet',
+  '87': 'nurseharrow', heronurse: 'nurseharrow', enfermeiraharrow: 'nurseharrow',
+  '88': 'baba', herobaba: 'baba',
+};
+
+function resolveCanonicalDeadlockHeroKey(heroNameOrId: string): string {
+  const norm = normalizeHeroShapeKey(heroNameOrId);
+  return DEADLOCK_HERO_ALIAS_TO_CANONICAL[norm] ?? norm;
+}
+
 export function resolveOfficialAbilityShape(
   heroName: string,
   abilityKey: string,
   abilityName: string,
   summary: string = '',
-  isBasicAttack: boolean = false
+  isBasicAttack: boolean = false,
+  explicitShape?: AbilityShape
 ): AbilityShape {
   if (isBasicAttack) return 'area';
-  const hKey = normalizeHeroShapeKey(heroName);
-  const k = abilityKey.trim().toLowerCase();
-  const override = OFFICIAL_ABILITY_SHAPES[hKey]?.[k];
+  if (explicitShape) return explicitShape;
+  const k = normalizeAbilitySlotKey(abilityKey);
+  const isDeadlockSlot = /^[1-4]$/.test(k);
+  const rawKey = isDeadlockSlot
+    ? resolveCanonicalDeadlockHeroKey(heroName)
+    : normalizeHeroShapeKey(heroName);
+  // Disambiguate Deadlock's "Graves" (slots 1..4) from LoL's "Graves" (Q/W/E/R)
+  const lookupHero = rawKey === 'graves' && isDeadlockSlot ? 'gravesdl' : rawKey;
+  const override = OFFICIAL_ABILITY_SHAPES[lookupHero]?.[k];
   if (override) return override;
   return classifyAbilityShape(abilityName, summary, false);
 }
@@ -1660,8 +1808,10 @@ export function classifyAbilityShape(
   if (isBasicAttack) return 'area';
   const combined = `${name} ${summary}`;
 
-  // Prioritize explicit skillshot / projectile wording BEFORE loose dash words
-  // (e.g. Lee Sin Q fires a projectile first and can recast to dash; Lux Q fires a sphere of light)
+  if (WALL_PATTERN.test(combined)) return 'wall';
+  if (TETHER_PATTERN.test(combined)) return 'tether';
+  if (TARGET_AOE_PATTERN.test(combined)) return 'target-aoe';
+
   const hasExplicitLine = LINE_PATTERN.test(combined);
   const hasExplicitDash = DASH_PATTERN.test(combined);
   const hasExplicitCone = CONE_PATTERN.test(combined);
@@ -1704,39 +1854,943 @@ export function computeTrueMapRadiusPct(
 ): number {
   const mapDiameter = unit === 'units' ? 14870 : DEADLOCK_MAP_DIAMETER_METERS;
   const rawPct = (Math.max(0, value) / mapDiameter) * 100 * scaleMultiplier;
-  return Number(Math.max(0.85, Math.min(48, rawPct)).toFixed(2));
+  // Minimum floor: 0.85% for LoL (~126u = exact melee AA) and 0.55% for Deadlock (~3.0m)
+  // Maximum cap: 142% (~map diagonal sqrt(2)*100) so semi-global/global ranges are never truncated at 48%
+  const minPct = unit === 'units' ? 0.85 : 0.55;
+  return Number(Math.max(minPct, Math.min(142, rawPct)).toFixed(2));
+}
+
+/**
+ * Computes the true half-width (in 0..100 SVG coordinates) of a projectile, beam, or sniper sightline
+ * so narrow sniper shots (Vindicta Assassinate, Caitlyn R, Jhin W) render as crisp precision beams
+ * rather than inflated rectangles.
+ */
+export function computeTrueLineHalfWidthPct(
+  widthNumeric: number | undefined,
+  unit: 'units' | 'meters',
+  isGlobalLine: boolean = false
+): number {
+  const mapDiameter = unit === 'units' ? 14870 : DEADLOCK_MAP_DIAMETER_METERS;
+  if (typeof widthNumeric === 'number' && Number.isFinite(widthNumeric) && widthNumeric > 0) {
+    const rawHalf = ((widthNumeric / 2) / mapDiameter) * 100;
+    return Number(Math.max(0.28, Math.min(3.2, rawHalf)).toFixed(2));
+  }
+  return isGlobalLine ? 0.42 : 0.65;
+}
+
+export interface ResolvedAbilityMapRange {
+  rangeNumeric?: number;
+  rangeUnit?: 'units' | 'meters';
+  rangeDisplay?: string;
+  isGlobal?: boolean;
+  secondaryRadius?: number;
+  secondaryLabel?: string;
+  widthNumeric?: number;
+  coneAngleDeg?: number;
+  officialShape?: AbilityShape;
+}
+
+/**
+ * Curated high-precision League of Legends ability geometry overrides cross-verified
+ * against Riot Data Dragon + League of Legends Wiki (Patch 26.24).
+ */
+interface LolCuratedAbilitySpec {
+  range?: number;
+  isGlobal?: boolean;
+  omit?: boolean;
+  shape?: AbilityShape;
+  secondaryRadius?: number;
+  secondaryLabel?: string;
+  widthNumeric?: number;
+  coneAngleDeg?: number;
+}
+
+const LOL_CURATED_ABILITIES: Record<string, LolCuratedAbilitySpec> = {
+  // Self-cast sentinels (Data Dragon stores 10000/25000 but there is no map range)
+  'aatrox:R': { omit: true },
+  'braum:E': { omit: true },
+  'khazix:R': { omit: true },
+  'leblanc:R': { omit: true },
+  'mordekaiser:W': { omit: true },
+  'shyvana:Q': { omit: true },
+
+  // True Global Projectiles / Beams (`global-line`)
+  'ashe:E': { isGlobal: true, shape: 'global-line', widthNumeric: 280, secondaryRadius: 1000, secondaryLabel: '1000 un. visão' },
+  'ashe:R': { isGlobal: true, shape: 'global-line', widthNumeric: 260, secondaryLabel: 'Global' },
+  'draven:R': { isGlobal: true, shape: 'global-line', widthNumeric: 320, secondaryLabel: 'Global' },
+  'ezreal:R': { isGlobal: true, shape: 'global-line', widthNumeric: 320, secondaryLabel: 'Global' },
+  'jinx:R': { isGlobal: true, shape: 'global-line', widthNumeric: 280, secondaryRadius: 400, secondaryLabel: '400 un. explosão' },
+  'senna:R': { isGlobal: true, shape: 'global-line', widthNumeric: 480, secondaryLabel: 'Feixe Global' },
+
+  // True Global Targeted / Map-Wide (`global-target`)
+  'gangplank:R': { isGlobal: true, shape: 'global-target', secondaryRadius: 580, secondaryLabel: '580 un. área' },
+  'karthus:R': { isGlobal: true, shape: 'global-target', secondaryLabel: 'Mapa Inteiro' },
+  'mel:R': { isGlobal: true, shape: 'global-target', secondaryLabel: 'Mapa Inteiro' },
+  'shen:R': { isGlobal: true, shape: 'global-target', secondaryRadius: 240, secondaryLabel: 'TP em Aliado' },
+  'soraka:R': { isGlobal: true, shape: 'global-target', secondaryLabel: 'Mapa Inteiro' },
+
+  // Long Semi-Globals & Snipers
+  'briar:R': { range: 12000, shape: 'line', widthNumeric: 220, secondaryRadius: 575, secondaryLabel: '575 un. área' },
+  'swain:W': { range: 7500, shape: 'target-aoe', secondaryRadius: 325, secondaryLabel: '325 un. área' },
+  'sion:R': { range: 7500, shape: 'dash', widthNumeric: 250 },
+  'nunu:W': { range: 7500, shape: 'dash', widthNumeric: 250 },
+  'taliyah:R': { range: 6500, shape: 'line', widthNumeric: 220, secondaryLabel: 'Muro 6500 un.' },
+  'twistedfate:R': { range: 5500, shape: 'target-aoe', secondaryRadius: 220, secondaryLabel: 'Revela Mapa' },
+  'pantheon:R': { range: 5500, shape: 'target-aoe', secondaryRadius: 450, secondaryLabel: '450 un. queda' },
+  'galio:R': { range: 5500, shape: 'target-aoe', secondaryRadius: 650, secondaryLabel: '650 un. área' },
+  'ziggs:R': { range: 5000, shape: 'target-aoe', secondaryRadius: 525, secondaryLabel: '525 un. área' },
+  'xerath:R': { range: 5000, shape: 'target-aoe', secondaryRadius: 275, secondaryLabel: '275 un. área' },
+  'kled:R': { range: 4500, shape: 'dash', secondaryRadius: 350, secondaryLabel: '350 un. impacto' },
+  'smolder:R': { range: 4200, shape: 'line', widthNumeric: 550 },
+  'nocturne:R': { range: 4000, shape: 'dash', secondaryLabel: 'Escuridão Global' },
+  'caitlyn:R': { range: 3500, shape: 'line', widthNumeric: 90, secondaryLabel: 'Sniper' },
+  'jhin:R': { range: 3500, shape: 'cone', coneAngleDeg: 60 },
+  'jhin:W': { range: 3000, shape: 'line', widthNumeric: 90, secondaryLabel: 'Sniper' },
+  'bard:R': { range: 3400, shape: 'target-aoe', secondaryRadius: 350, secondaryLabel: '350 un. estase' },
+  'lux:R': { range: 3340, shape: 'line', widthNumeric: 200 },
+  'kaisa:W': { range: 3000, shape: 'line', widthNumeric: 180 },
+  'kaisa:R': { range: 3000, shape: 'dash' },
+  'ryze:R': { range: 3000, shape: 'target-aoe', secondaryRadius: 475, secondaryLabel: '475 un. portal' },
+  'vex:R': { range: 3000, shape: 'line', widthNumeric: 220 },
+  'urgot:R': { range: 2500, shape: 'line', widthNumeric: 160 },
+  'akshan:R': { range: 2500, shape: 'line', widthNumeric: 110 },
+
+  // Rings (Inner + Outer Edge)
+  'darius:Q': { range: 425, shape: 'ring', secondaryRadius: 220, secondaryLabel: '220–425 un.' },
+  'lillia:Q': { range: 485, shape: 'ring', secondaryRadius: 225, secondaryLabel: '225–485 un.' },
+  'thresh:R': { range: 450, shape: 'ring', secondaryRadius: 350, secondaryLabel: 'Borda 450 un.' },
+
+  // Walls (Perpendicular Barrier at Cast Distance)
+  'anivia:W': { range: 1000, shape: 'wall', secondaryRadius: 800, secondaryLabel: '800 un. muro' },
+  'yasuo:W': { range: 400, shape: 'wall', secondaryRadius: 500, secondaryLabel: '500 un. muro' },
+  'karthus:W': { range: 1000, shape: 'wall', secondaryRadius: 1200, secondaryLabel: '1200 un. muro' },
+  'azir:R': { range: 250, shape: 'wall', secondaryRadius: 700, secondaryLabel: '700 un. muro' },
+  'jayce:E': { range: 650, shape: 'wall', secondaryRadius: 500, secondaryLabel: '500 un. portal' },
+
+  // Tethers (Cast + Break Range)
+  'karma:W': { range: 675, shape: 'tether', secondaryRadius: 1000, secondaryLabel: '1000 un. quebra' },
+  'leblanc:E': { range: 925, shape: 'tether', secondaryRadius: 865, secondaryLabel: '865 un. quebra' },
+  'morgana:R': { range: 625, shape: 'tether', secondaryRadius: 625, secondaryLabel: '625 un. vínculo' },
+  'kled:Q': { range: 800, shape: 'tether', secondaryRadius: 1000, secondaryLabel: '1000 un. quebra' },
+  'fiddlesticks:W': { range: 650, shape: 'tether', secondaryRadius: 725, secondaryLabel: '725 un. quebra' },
+  'nocturne:E': { range: 425, shape: 'tether', secondaryRadius: 465, secondaryLabel: '465 un. quebra' },
+
+  // Target-AoE (Cast Range + Impact Zone Radius)
+  'lux:E': { range: 1100, shape: 'target-aoe', secondaryRadius: 310, secondaryLabel: '310 un. área' },
+  'brand:W': { range: 900, shape: 'target-aoe', secondaryRadius: 260, secondaryLabel: '260 un. área' },
+  'chogath:Q': { range: 950, shape: 'target-aoe', secondaryRadius: 250, secondaryLabel: '250 un. área' },
+  'orianna:Q': { range: 825, shape: 'target-aoe', secondaryRadius: 175, secondaryLabel: '175 un. esfera' },
+  'syndra:Q': { range: 800, shape: 'target-aoe', secondaryRadius: 210, secondaryLabel: '210 un. esfera' },
+  'veigar:W': { range: 950, shape: 'target-aoe', secondaryRadius: 240, secondaryLabel: '240 un. área' },
+  'veigar:E': { range: 725, shape: 'target-aoe', secondaryRadius: 375, secondaryLabel: '375 un. jaula' },
+  'xerath:W': { range: 1000, shape: 'target-aoe', secondaryRadius: 275, secondaryLabel: '275 un. área' },
+  'ziggs:Q': { range: 850, shape: 'target-aoe', secondaryRadius: 180, secondaryLabel: '180 un. área' },
+  'ziggs:W': { range: 1000, shape: 'target-aoe', secondaryRadius: 325, secondaryLabel: '325 un. área' },
+  'ziggs:E': { range: 900, shape: 'target-aoe', secondaryRadius: 250, secondaryLabel: '250 un. campo' },
+  'anivia:R': { range: 750, shape: 'target-aoe', secondaryRadius: 400, secondaryLabel: '400 un. área' },
+  'morgana:W': { range: 900, shape: 'target-aoe', secondaryRadius: 275, secondaryLabel: '275 un. área' },
+  'cassiopeia:Q': { range: 850, shape: 'target-aoe', secondaryRadius: 200, secondaryLabel: '200 un. área' },
+  'cassiopeia:W': { range: 700, shape: 'target-aoe', secondaryRadius: 200, secondaryLabel: '200 un. miasma' },
+  'karthus:Q': { range: 875, shape: 'target-aoe', secondaryRadius: 160, secondaryLabel: '160 un. área' },
+  'gragas:Q': { range: 850, shape: 'target-aoe', secondaryRadius: 275, secondaryLabel: '275 un. barril' },
+  'gragas:R': { range: 1000, shape: 'target-aoe', secondaryRadius: 400, secondaryLabel: '400 un. explosão' },
+  'missfortune:E': { range: 1000, shape: 'target-aoe', secondaryRadius: 350, secondaryLabel: '350 un. área' },
+  'viktor:W': { range: 800, shape: 'target-aoe', secondaryRadius: 325, secondaryLabel: '325 un. campo' },
+  'viktor:R': { range: 700, shape: 'target-aoe', secondaryRadius: 325, secondaryLabel: '325 un. área' },
+  'annie:R': { range: 600, shape: 'target-aoe', secondaryRadius: 250, secondaryLabel: '250 un. área' },
+  'leona:R': { range: 1200, shape: 'target-aoe', secondaryRadius: 325, secondaryLabel: '325 un. área' },
+  'nami:Q': { range: 875, shape: 'target-aoe', secondaryRadius: 200, secondaryLabel: '200 un. bolha' },
+  'zyra:Q': { range: 800, shape: 'target-aoe', secondaryRadius: 200, secondaryLabel: '200 un. área' },
+  'zyra:R': { range: 700, shape: 'target-aoe', secondaryRadius: 500, secondaryLabel: '500 un. área' },
+  'caitlyn:W': { range: 800, shape: 'target-aoe', secondaryRadius: 135, secondaryLabel: 'Armadilha' },
+  'jinx:E': { range: 925, shape: 'target-aoe', secondaryRadius: 220, secondaryLabel: 'Armadilhas' },
+  'seraphine:Q': { range: 900, shape: 'target-aoe', secondaryRadius: 350, secondaryLabel: '350 un. área' },
+  'aurelionsol:E': { range: 750, shape: 'target-aoe', secondaryRadius: 275, secondaryLabel: '275 un. vórtice' },
+  'aurelionsol:R': { range: 1250, shape: 'target-aoe', secondaryRadius: 380, secondaryLabel: '380 un. impacto' },
+  'ekko:W': { range: 1600, shape: 'target-aoe', secondaryRadius: 375, secondaryLabel: '375 un. campo' },
+  'graves:W': { range: 950, shape: 'target-aoe', secondaryRadius: 250, secondaryLabel: '250 un. fumaça' },
+  'soraka:Q': { range: 800, shape: 'target-aoe', secondaryRadius: 235, secondaryLabel: '235 un. área' },
+  'soraka:E': { range: 925, shape: 'target-aoe', secondaryRadius: 250, secondaryLabel: '250 un. silêncio' },
+
+  // Sentinel corrections + precise cones/dashes
+  'aatrox:Q': { range: 625, shape: 'line', widthNumeric: 180 },
+  'aatrox:E': { range: 300, shape: 'dash' },
+  'bard:Q': { range: 950, shape: 'line', widthNumeric: 120 },
+  'evelynn:R': { range: 500, shape: 'cone', coneAngleDeg: 180 },
+  'hecarim:R': { range: 1000, shape: 'dash', secondaryRadius: 315, secondaryLabel: '315 un. medo' },
+  'jarvaniv:R': { range: 650, shape: 'dash', secondaryRadius: 325, secondaryLabel: '325 un. arena' },
+  'malphite:R': { range: 1000, shape: 'dash', secondaryRadius: 325, secondaryLabel: '325 un. impacto' },
+  'zac:E': { range: 1800, shape: 'dash', secondaryRadius: 300, secondaryLabel: '300 un. queda' },
+  'janna:W': { range: 550, shape: 'line' },
+  'katarina:W': { range: 400, shape: 'area' },
+  'missfortune:R': { range: 1450, shape: 'cone', coneAngleDeg: 30 },
+  'ashe:W': { range: 1200, shape: 'cone', coneAngleDeg: 46 },
+  'annie:W': { range: 600, shape: 'cone', coneAngleDeg: 50 },
+  'chogath:W': { range: 650, shape: 'cone', coneAngleDeg: 60 },
+  'kassadin:E': { range: 600, shape: 'cone', coneAngleDeg: 80 },
+  'cassiopeia:R': { range: 825, shape: 'cone', coneAngleDeg: 80 },
+  'camille:W': { range: 650, shape: 'cone', coneAngleDeg: 70 },
+  'graves:R': { range: 1000, shape: 'cone', coneAngleDeg: 45 },
+  'darius:E': { range: 535, shape: 'cone', coneAngleDeg: 50 },
+  'ornn:W': { range: 500, shape: 'cone', coneAngleDeg: 50 },
+  'rammus:R': { range: 800, shape: 'dash', secondaryRadius: 400, secondaryLabel: '400 un. queda' },
+  'seraphine:R': { range: 1200, shape: 'line', widthNumeric: 320 },
+  'sett:W': { range: 790, shape: 'cone', coneAngleDeg: 45 },
+  'sion:Q': { range: 750, shape: 'cone', coneAngleDeg: 45 },
+  'tahmkench:R': { range: 250, shape: 'area' },
+  'twistedfate:Q': { range: 1450, shape: 'cone', coneAngleDeg: 56 },
+  'warwick:R': { range: 850, shape: 'dash' },
+  'yone:E': { range: 300, shape: 'dash' },
+  'yone:W': { range: 600, shape: 'cone', coneAngleDeg: 80 },
+  'yuumi:Q': { range: 1150, shape: 'line' },
+  'yuumi:W': { range: 700, shape: 'dash' },
+  'zeri:E': { range: 300, shape: 'dash' },
+  'zaahen:Q': { range: 225, shape: 'area' },
+  'zaahen:E': { range: 375, shape: 'dash' },
+};
+
+/**
+ * Normalizes a League of Legends ability range from Riot Data Dragon (`rangeBurn` / `range`)
+ * into an accurate Summoner's Rift (14870 × 14870 units) tactical map range, including
+ * true global classification, dual-range AoE/wall/ring/tether parameters, and cone angles.
+ */
+export function resolveLolAbilityMapRange(
+  champIdOrName: string,
+  spellKey: string,
+  rawRangeBurn?: string,
+  rawRangeArr?: number[]
+): ResolvedAbilityMapRange {
+  const normChamp = String(champIdOrName || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+  const normKey = String(spellKey || '')
+    .trim()
+    .toUpperCase();
+  const lookupKey = `${normChamp}:${normKey}`;
+
+  const curated = LOL_CURATED_ABILITIES[lookupKey];
+  if (curated?.omit) {
+    return {};
+  }
+
+  if (curated?.isGlobal) {
+    return {
+      rangeNumeric: 14870,
+      rangeUnit: 'units',
+      rangeDisplay: 'Global',
+      isGlobal: true,
+      secondaryRadius: curated.secondaryRadius,
+      secondaryLabel: curated.secondaryLabel,
+      widthNumeric: curated.widthNumeric,
+      coneAngleDeg: curated.coneAngleDeg,
+      officialShape: curated.shape ?? 'global-target',
+    };
+  }
+
+  if (curated && typeof curated.range === 'number' && curated.range > 0) {
+    return {
+      rangeNumeric: curated.range,
+      rangeUnit: 'units',
+      rangeDisplay: `${curated.range} un.`,
+      secondaryRadius: curated.secondaryRadius,
+      secondaryLabel: curated.secondaryLabel,
+      widthNumeric: curated.widthNumeric,
+      coneAngleDeg: curated.coneAngleDeg,
+      officialShape: curated.shape,
+    };
+  }
+
+  const candidates: number[] = [];
+  if (Array.isArray(rawRangeArr)) {
+    for (const n of rawRangeArr) {
+      if (typeof n === 'number' && Number.isFinite(n) && n > 0) {
+        candidates.push(n);
+      }
+    }
+  }
+  if (candidates.length === 0 && rawRangeBurn) {
+    const parts = String(rawRangeBurn).split('/');
+    for (const part of parts) {
+      const n = Number(part.replace(/[^\d.]/g, ''));
+      if (Number.isFinite(n) && n > 0) {
+        candidates.push(n);
+      }
+    }
+  }
+
+  if (candidates.length === 0) {
+    return {};
+  }
+
+  const maxRankRange = Math.max(...candidates);
+
+  // Riot uint32 overflow or bogus sentinel > 15000 not in curated global allowlist -> ignore
+  if (maxRankRange > 15000) {
+    return {};
+  }
+
+  // Tiny self-buff sentinels (1, 20, 40) are not real cast ranges
+  if (maxRankRange <= 50) {
+    return {};
+  }
+
+  const rounded = Math.round(maxRankRange);
+  return {
+    rangeNumeric: rounded,
+    rangeUnit: 'units',
+    rangeDisplay: `${rounded} un.`,
+    ...(curated
+      ? {
+          secondaryRadius: curated.secondaryRadius,
+          secondaryLabel: curated.secondaryLabel,
+          widthNumeric: curated.widthNumeric,
+          coneAngleDeg: curated.coneAngleDeg,
+          officialShape: curated.shape,
+        }
+      : {}),
+  };
+}
+
+export interface DeadlockRawAbilityProperty {
+  value?: unknown;
+  postfix?: string;
+  label?: string;
+}
+
+interface DeadlockCuratedAbilitySpec {
+  castRange?: number;
+  secondaryRadius?: number;
+  secondaryLabel?: string;
+  widthNumeric?: number;
+  coneAngleDeg?: number;
+  isGlobal?: boolean;
+  omit?: boolean;
+  shape: AbilityShape;
+}
+
+/**
+ * Curated Deadlock hero ability mechanics cross-verified across Valve's live API
+ * (`/v1/assets/heroes` + `/v1/assets/items/by-hero-id`) and deadlock.wiki for all 44 active heroes.
+ * Solves Valve API quirks where thrown grenades/traps only expose AoE `Radius` (no throw cast range),
+ * physics skillshots expose `{}` empty props, or global ultimates use `SearchRadius`/`AbilityCastRange=600m`.
+ */
+const DEADLOCK_CURATED_ABILITIES: Record<string, DeadlockCuratedAbilitySpec> = {
+  // Abrams
+  'abrams:1': { castRange: 8, shape: 'area' },
+  'abrams:2': { castRange: 18, widthNumeric: 2.2, shape: 'dash' },
+  'abrams:4': { castRange: 25, secondaryRadius: 9, secondaryLabel: '9m impacto', shape: 'dash' },
+
+  // Apollo
+  'apollo:1': { castRange: 12, secondaryRadius: 6.5, secondaryLabel: '6.5m sigilo', shape: 'target-aoe' },
+  'apollo:2': { castRange: 35, secondaryRadius: 6, secondaryLabel: '6m corte', shape: 'dash' },
+  'apollo:3': { castRange: 13, shape: 'dash' },
+  'apollo:4': { castRange: 27, secondaryRadius: 7, secondaryLabel: '7m corte', shape: 'dash' },
+
+  // Baba
+  'baba:1': { castRange: 35, secondaryRadius: 3.5, secondaryLabel: '3.5m explosão', shape: 'target-aoe' },
+  'baba:2': { castRange: 8, shape: 'area' },
+  'baba:3': { castRange: 12, secondaryRadius: 6, secondaryLabel: '6m área', shape: 'target-aoe' },
+  'baba:4': { castRange: 20, coneAngleDeg: 40, shape: 'cone' },
+
+  // Bebop
+  'bebop:1': { castRange: 6, secondaryRadius: 14, secondaryLabel: '14m impacto', shape: 'area' },
+  'bebop:2': { castRange: 6, secondaryRadius: 8, secondaryLabel: '8m explosão', shape: 'target-aoe' },
+  'bebop:3': { castRange: 30, widthNumeric: 1.6, shape: 'line' },
+  'bebop:4': { castRange: 70, widthNumeric: 2.9, shape: 'line' },
+
+  // Billy
+  'billy:1': { castRange: 10, coneAngleDeg: 50, shape: 'cone' },
+  'billy:2': { castRange: 16, widthNumeric: 2.5, shape: 'dash' },
+  'billy:4': { castRange: 12, secondaryRadius: 45, secondaryLabel: '45m quebra', shape: 'tether' },
+
+  // Calico
+  'calico:1': { castRange: 30, secondaryRadius: 3, secondaryLabel: '3m bombas', shape: 'target-aoe' },
+  'calico:2': { castRange: 9, secondaryRadius: 4, secondaryLabel: '4m corte', shape: 'dash' },
+  'calico:4': { castRange: 7.5, shape: 'area' },
+
+  // Celeste
+  'celeste:1': { castRange: 10, coneAngleDeg: 70, shape: 'cone' },
+  'celeste:2': { castRange: 14, shape: 'area' },
+  'celeste:3': { castRange: 25, secondaryRadius: 8, secondaryLabel: '8m explosão', shape: 'target-aoe' },
+  'celeste:4': { castRange: 35, secondaryRadius: 15, secondaryLabel: '15m ricochete', widthNumeric: 2.0, shape: 'line' },
+
+  // Deadman Danny
+  'deadmandanny:1': { castRange: 35, secondaryRadius: 3.5, secondaryLabel: '3.5m mísseis', widthNumeric: 2.4, shape: 'line' },
+  'deadmandanny:2': { castRange: 6.5, shape: 'area' },
+  'deadmandanny:3': { castRange: 22, widthNumeric: 2.75, shape: 'line' },
+  'deadmandanny:4': { castRange: 10, shape: 'dash' },
+
+  // Drifter
+  'drifter:1': { castRange: 16, coneAngleDeg: 50, shape: 'cone' },
+  'drifter:2': { castRange: 40, widthNumeric: 1.4, shape: 'line' },
+  'drifter:3': { castRange: 80, secondaryRadius: 20, secondaryLabel: '20m isolamento', shape: 'ring' },
+  'drifter:4': { castRange: 100, shape: 'area' },
+
+  // Dynamo
+  'dynamo:1': { castRange: 16, widthNumeric: 5.5, shape: 'line' },
+  'dynamo:2': { castRange: 10, shape: 'dash' },
+  'dynamo:3': { castRange: 8, shape: 'area' },
+  'dynamo:4': { castRange: 7, shape: 'area' },
+
+  // Graves (Deadlock)
+  'graves:1': { castRange: 25, secondaryRadius: 7, secondaryLabel: '7m área', shape: 'target-aoe' },
+  'graves:2': { castRange: 24, secondaryRadius: 14, secondaryLabel: '14m fenda', shape: 'wall' },
+  'graves:4': { castRange: 20, secondaryRadius: 8, secondaryLabel: '8m aura', shape: 'target-aoe' },
+
+  // Grey Talon
+  'greytalon:1': { castRange: 65, widthNumeric: 1.4, shape: 'line' },
+  'greytalon:2': { omit: true, shape: 'dash' },
+  'greytalon:3': { castRange: 30, secondaryRadius: 6.5, secondaryLabel: '6.5m armadilha', shape: 'target-aoe' },
+  'greytalon:4': { isGlobal: true, secondaryRadius: 12, secondaryLabel: '12m explosão', shape: 'global-target' },
+
+  // Haze
+  'haze:1': { castRange: 40, widthNumeric: 1.0, shape: 'line' },
+  'haze:2': { castRange: 18, secondaryLabel: 'Detecção 18m', shape: 'area' },
+  'haze:4': { castRange: 16, shape: 'area' },
+
+  // Holliday
+  'holliday:1': { castRange: 28, secondaryRadius: 6, secondaryLabel: '6m explosão', shape: 'target-aoe' },
+  'holliday:2': { castRange: 16, secondaryRadius: 9, secondaryLabel: '9m queda', shape: 'dash' },
+  'holliday:4': { castRange: 20, shape: 'tether' },
+
+  // Infernus
+  'infernus:1': { castRange: 20, coneAngleDeg: 45, shape: 'cone' },
+  'infernus:2': { castRange: 22, secondaryRadius: 4.5, secondaryLabel: '4.5m rastro', shape: 'dash' },
+  'infernus:4': { castRange: 12, shape: 'area' },
+
+  // Ivy
+  'ivy:1': { castRange: 32, secondaryRadius: 6, secondaryLabel: '6m espinhos', shape: 'target-aoe' },
+  'ivy:2': { castRange: 16, secondaryRadius: 16, secondaryLabel: '16m vínculo', shape: 'tether' },
+  'ivy:3': { castRange: 5.8, shape: 'area' },
+  'ivy:4': { castRange: 22, secondaryRadius: 20, secondaryLabel: '20m bomba', shape: 'dash' },
+
+  // Kelvin
+  'kelvin:1': { castRange: 32, secondaryRadius: 6.5, secondaryLabel: '6.5m granada', shape: 'target-aoe' },
+  'kelvin:2': { castRange: 28, secondaryRadius: 5, secondaryLabel: '5m trilha', shape: 'dash' },
+  'kelvin:3': { castRange: 25, widthNumeric: 1.4, shape: 'line' },
+  'kelvin:4': { castRange: 8, secondaryRadius: 10, secondaryLabel: '10m domo', shape: 'target-aoe' },
+
+  // Lady Geist
+  'ladygeist:1': { castRange: 32, secondaryRadius: 7, secondaryLabel: '7m bomba', shape: 'target-aoe' },
+  'ladygeist:2': { castRange: 18, secondaryRadius: 28, secondaryLabel: '28m quebra', shape: 'tether' },
+  'ladygeist:3': { castRange: 35, coneAngleDeg: 24, shape: 'cone' },
+  'ladygeist:4': { castRange: 5.5, shape: 'tether' },
+
+  // Lash
+  'lash:1': { castRange: 25, secondaryRadius: 10, secondaryLabel: '10m impacto', shape: 'dash' },
+  'lash:2': { castRange: 30, shape: 'dash' },
+  'lash:3': { castRange: 20, coneAngleDeg: 40, shape: 'cone' },
+  'lash:4': { castRange: 20, secondaryRadius: 14, secondaryLabel: '14m arremesso', shape: 'target-aoe' },
+
+  // McGinnis
+  'mcginnis:1': { castRange: 20, secondaryRadius: 30, secondaryLabel: '30m torre', shape: 'target-aoe' },
+  'mcginnis:2': { castRange: 15, secondaryRadius: 6, secondaryLabel: '6m cura', shape: 'target-aoe' },
+  'mcginnis:3': { castRange: 50, secondaryRadius: 16, secondaryLabel: '16m muro', shape: 'wall' },
+  'mcginnis:4': { castRange: 36, secondaryRadius: 4.5, secondaryLabel: '4.5m foguetes', shape: 'target-aoe' },
+
+  // Mina
+  'mina:1': { castRange: 10, coneAngleDeg: 60, shape: 'cone' },
+  'mina:2': { castRange: 9, shape: 'dash' },
+  'mina:4': { castRange: 40, coneAngleDeg: 40, shape: 'cone' },
+
+  // Mirage
+  'mirage:1': { castRange: 35, widthNumeric: 1.8, shape: 'line' },
+  'mirage:2': { castRange: 20, secondaryRadius: 4, secondaryLabel: '4m tornado', shape: 'dash' },
+  'mirage:3': { castRange: 40, shape: 'area' },
+  'mirage:4': { isGlobal: true, secondaryRadius: 10, secondaryLabel: 'TP no Minimapa', shape: 'global-target' },
+
+  // Mo & Krill
+  'moandkrill:1': { castRange: 9, shape: 'area' },
+  'moandkrill:2': { castRange: 5.5, shape: 'area' },
+  'moandkrill:3': { castRange: 25, coneAngleDeg: 36, shape: 'cone' },
+  'moandkrill:4': { castRange: 4, shape: 'area' },
+
+  // Nurse Harrow
+  'nurseharrow:1': { castRange: 32, secondaryRadius: 6.5, secondaryLabel: '6.5m área', shape: 'target-aoe' },
+  'nurseharrow:2': { castRange: 13, secondaryRadius: 4, secondaryLabel: '4m vapor', shape: 'target-aoe' },
+  'nurseharrow:4': { castRange: 35, coneAngleDeg: 180, shape: 'cone' },
+
+  // Paige
+  'paige:1': { castRange: 20, widthNumeric: 4.0, shape: 'line' },
+  'paige:2': { castRange: 35, secondaryRadius: 6, secondaryLabel: '6m escudo', shape: 'target-aoe' },
+  'paige:3': { castRange: 30, secondaryRadius: 7.5, secondaryLabel: '7.5m área', shape: 'target-aoe' },
+  'paige:4': { isGlobal: true, widthNumeric: 6.0, secondaryLabel: 'Onda Global', shape: 'global-line' },
+
+  // Paradox
+  'paradox:1': { castRange: 32, secondaryRadius: 5.5, secondaryLabel: '5.5m pulso', shape: 'target-aoe' },
+  'paradox:2': { castRange: 12, secondaryRadius: 8, secondaryLabel: '8m muro', shape: 'wall' },
+  'paradox:3': { castRange: 55, widthNumeric: 1.2, shape: 'line' },
+  'paradox:4': { castRange: 25, widthNumeric: 1.6, shape: 'line' },
+
+  // Pocket
+  'pocket:1': { castRange: 32, secondaryRadius: 4.5, secondaryLabel: '4.5m projétil', shape: 'target-aoe' },
+  'pocket:2': { castRange: 30, secondaryRadius: 5, secondaryLabel: '5m manto', widthNumeric: 3.0, shape: 'line' },
+  'pocket:3': { castRange: 12, shape: 'area' },
+  'pocket:4': { castRange: 9, shape: 'area' },
+
+  // Rat King
+  'ratking:1': { castRange: 32, secondaryRadius: 8, secondaryLabel: '8m estilhaços', shape: 'target-aoe' },
+  'ratking:2': { castRange: 50, secondaryRadius: 10, secondaryLabel: '10m enxame', shape: 'target-aoe' },
+  'ratking:4': { castRange: 20, shape: 'area' },
+
+  // Rem
+  'rem:1': { castRange: 40, secondaryRadius: 5, secondaryLabel: '5m área', shape: 'target-aoe' },
+  'rem:2': { castRange: 23, shape: 'dash' },
+  'rem:3': { castRange: 45, secondaryRadius: 10, secondaryLabel: '10m aura', shape: 'target-aoe' },
+  'rem:4': { castRange: 24, secondaryRadius: 19, secondaryLabel: '19m sono', shape: 'target-aoe' },
+
+  // Seven
+  'seven:1': { castRange: 35, secondaryRadius: 4.25, secondaryLabel: '4.3m choque', widthNumeric: 8.5, shape: 'line' },
+  'seven:2': { castRange: 15, secondaryRadius: 5, secondaryLabel: '5m choque', shape: 'target-aoe' },
+  'seven:3': { castRange: 10, secondaryLabel: '10m cadeia', shape: 'area' },
+  'seven:4': { castRange: 30, secondaryRadius: 10, secondaryLabel: '10m–30m', shape: 'ring' },
+
+  // Shiv
+  'shiv:1': { castRange: 38, widthNumeric: 1.0, shape: 'line' },
+  'shiv:2': { castRange: 12, widthNumeric: 2.5, shape: 'dash' },
+  'shiv:4': { castRange: 12, shape: 'dash' },
+
+  // Silver
+  'silver:1': { omit: true, shape: 'area' },
+  'silver:2': { castRange: 10.6, shape: 'dash' },
+  'silver:3': { castRange: 35, widthNumeric: 1.6, shape: 'line' },
+
+  // Sinclair
+  'sinclair:1': { castRange: 40, secondaryRadius: 3.25, secondaryLabel: '3.3m explosão', shape: 'target-aoe' },
+  'sinclair:2': { castRange: 15, secondaryRadius: 20, secondaryLabel: '20m vínculo', shape: 'target-aoe' },
+  'sinclair:3': { castRange: 24, secondaryRadius: 6, secondaryLabel: '6m área', shape: 'target-aoe' },
+  'sinclair:4': { castRange: 20, widthNumeric: 1.8, shape: 'line' },
+
+  // Solomon
+  'solomon:1': { castRange: 20, secondaryRadius: 3.5, secondaryLabel: '3.5m área', shape: 'target-aoe' },
+  'solomon:2': { castRange: 28, coneAngleDeg: 30, shape: 'cone' },
+  'solomon:3': { castRange: 24, widthNumeric: 2.4, shape: 'line' },
+  'solomon:4': { castRange: 30, secondaryRadius: 8, secondaryLabel: '8m aura', shape: 'target-aoe' },
+
+  // The Doorman
+  'thedoorman:1': { castRange: 32, secondaryRadius: 5.5, secondaryLabel: '5.5m sino', shape: 'target-aoe' },
+  'thedoorman:2': { castRange: 50, secondaryRadius: 65, secondaryLabel: '65m portal', shape: 'target-aoe' },
+  'thedoorman:3': { castRange: 20, widthNumeric: 2.4, shape: 'line' },
+  'thedoorman:4': { castRange: 7, shape: 'area' },
+
+  // Venator
+  'venator:1': { castRange: 32, secondaryRadius: 4.5, secondaryLabel: '4.5m fogo', shape: 'target-aoe' },
+  'venator:2': { castRange: 10, coneAngleDeg: 60, shape: 'cone' },
+  'venator:3': { castRange: 22, secondaryRadius: 2, secondaryLabel: '2m armadilha', shape: 'target-aoe' },
+  'venator:4': { omit: true, shape: 'area' },
+
+  // Victor
+  'victor:1': { castRange: 28, coneAngleDeg: 40, shape: 'cone' },
+  'victor:3': { castRange: 8, shape: 'area' },
+  'victor:4': { castRange: 18, shape: 'area' },
+
+  // Vindicta
+  'vindicta:1': { castRange: 32, secondaryRadius: 9, secondaryLabel: '9m estaca', shape: 'target-aoe' },
+  'vindicta:2': { omit: true, shape: 'dash' },
+  'vindicta:3': { castRange: 45, secondaryRadius: 4, secondaryLabel: '4m ricochete', widthNumeric: 1.6, shape: 'line' },
+  'vindicta:4': { isGlobal: true, widthNumeric: 1.2, secondaryLabel: 'Sniper Global', shape: 'global-line' },
+
+  // Violet
+  'violet:1': { castRange: 25, secondaryRadius: 2.5, secondaryLabel: '2.5m tinta', shape: 'target-aoe' },
+  'violet:2': { castRange: 15, coneAngleDeg: 90, shape: 'cone' },
+  'violet:3': { castRange: 25, secondaryRadius: 35, secondaryLabel: '35m quebra', shape: 'tether' },
+  'violet:4': { castRange: 18, shape: 'area' },
+
+  // Viscous
+  'viscous:1': { castRange: 32, secondaryRadius: 5, secondaryLabel: '5m gosma', shape: 'target-aoe' },
+  'viscous:2': { castRange: 20, secondaryRadius: 3, secondaryLabel: '3m cubo', shape: 'target-aoe' },
+  'viscous:3': { castRange: 40, secondaryRadius: 4, secondaryLabel: '4m soco', shape: 'target-aoe' },
+  'viscous:4': { castRange: 30, widthNumeric: 2.8, shape: 'dash' },
+
+  // Vyper
+  'vyper:1': { castRange: 38, widthNumeric: 1.0, shape: 'line' },
+  'vyper:2': { castRange: 10, widthNumeric: 1.4, shape: 'line' },
+  'vyper:4': { castRange: 30, secondaryRadius: 12, secondaryLabel: '12m petrificar', shape: 'target-aoe' },
+
+  // Warden
+  'warden:1': { castRange: 32, secondaryRadius: 5.5, secondaryLabel: '5.5m frasco', shape: 'target-aoe' },
+  'warden:3': { castRange: 15, secondaryRadius: 20, secondaryLabel: '20m fuga', shape: 'tether' },
+  'warden:4': { castRange: 11, coneAngleDeg: 115, shape: 'cone' },
+
+  // Wraith
+  'wraith:1': { castRange: 40, secondaryRadius: 4, secondaryLabel: '4m carta', shape: 'target-aoe' },
+  'wraith:2': { castRange: 25, shape: 'dash' },
+  'wraith:4': { castRange: 10, secondaryRadius: 13, secondaryLabel: '13m arremesso', shape: 'target-aoe' },
+
+  // Yamato
+  'yamato:1': { castRange: 22, widthNumeric: 3.2, shape: 'line' },
+  'yamato:2': { castRange: 23, shape: 'dash' },
+  'yamato:3': { castRange: 13, coneAngleDeg: 90, shape: 'cone' },
+};
+
+const DEADLOCK_PRIMARY_DISTANCE_KEYS = [
+  'AbilityCastRange',
+  'CastRange',
+  'MaxRange',
+  'Range',
+  'StompRange',
+  'DashRange',
+  'AttackDashRange',
+  'PathLength',
+  'BeamLength',
+  'SlashLength',
+  'ChainLength',
+  'RopeLength',
+  'ZombieWallLength',
+  'TurretAttackRange',
+  'MeleeAttackLength',
+  'ThrowDistance',
+  'TossDistance',
+  'MoveDistance',
+  'SelfMoveDistance',
+  'DoorwayDistance',
+  'ExpireDistance',
+];
+
+const DEADLOCK_PRIMARY_RADIUS_KEYS = [
+  'Radius',
+  'AbilityRadius',
+  'ExplosionRadius',
+  'ExplodeRadius',
+  'VacuumRadius',
+  'ImpactRadius',
+  'CaptureRadius',
+  'TetherRadius',
+  'ShockRadius',
+  'ChainRadius',
+  'LeashRadius',
+  'LightningStrikeRadius',
+  'FlameAuraRadius',
+  'AuraRadius',
+  'GroundAuraRadius',
+  'BurnRadius',
+  'HealRadius',
+  'ChargeRadius',
+  'DashRadius',
+  'LeapRadius',
+  'SlashRadius',
+  'SigilRadius',
+  'TimeWarpRadius',
+  'GroveRadius',
+  'OnLandDamageRadius',
+  'ShoveRadius',
+  'BounceRadius',
+  'AllyRadius',
+  'ResourceRadius',
+  'BallRadius',
+  'LeechCrawlRadius',
+  'ModifierRadius',
+  'MeleeRadius',
+  'TimeWallWidth',
+];
+
+const DEADLOCK_NON_GAMEPLAY_RANGE_KEY =
+  /camera|sound|preview|speed|velocity|persecond|permeter|aboveground|height|vertical|thick|spacing|stagger|gap|edge|offset|delay|fade|hitradius|collision|falloff|minrange|multiplier|scale|bonus|percent|pct|search|nav|amp|whisker|vision|spotted|invis|ignore|friendly|place|follow|kill|draw|delta|fx|visual|extra|shard|snap|break|goingup|tomaxtime|forbonusdamage|softradius/i;
+
+function parseDeadlockMeterProp(prop?: DeadlockRawAbilityProperty): {
+  meters: number;
+  explicitMeters: boolean;
+} | null {
+  if (!prop || prop.value === undefined || prop.value === null) return null;
+  const postfix = String(prop.postfix || '').trim().toLowerCase();
+  const rawStr = String(prop.value).trim();
+  if (!rawStr) return null;
+  // Never treat percentages, durations, or velocities as map distances
+  if (
+    postfix === '%' ||
+    postfix.includes('%') ||
+    postfix === 's' ||
+    postfix.includes('/s') ||
+    rawStr.includes('%')
+  ) {
+    return null;
+  }
+  const match = rawStr.match(/^(-?\d+(?:\.\d+)?)\s*(m)?$/i);
+  if (!match) return null;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const explicitMeters = Boolean(match[2]) || postfix === 'm';
+  return { meters: num, explicitMeters };
+}
+
+function parseDeadlockAngleProp(props: Record<string, DeadlockRawAbilityProperty | undefined>): number | undefined {
+  const angleKeys = ['TargetingConeAngle', 'ConeAngle', 'SpreadAngle', 'LockonConeAngle', 'SlashConeAngle'];
+  for (const key of angleKeys) {
+    const raw = props[key]?.value;
+    if (raw === undefined || raw === null) continue;
+    const n = Number(String(raw).replace(/[^\d.]/g, ''));
+    if (Number.isFinite(n) && n >= 10 && n <= 200) {
+      return Math.round(n);
+    }
+  }
+  return undefined;
+}
+
+function parseDeadlockWidthProp(props: Record<string, DeadlockRawAbilityProperty | undefined>): number | undefined {
+  const widthKeys = ['BeamWidth', 'PathWidth', 'StompWidth', 'InitialWidth', 'TimeWallWidth', 'KnightChargeWidth'];
+  for (const key of widthKeys) {
+    const parsed = parseDeadlockMeterProp(props[key]);
+    if (parsed && parsed.meters > 0 && parsed.meters <= 30) {
+      return Number(parsed.meters.toFixed(2));
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts the true tactical map range, dual-range AoE/wall/tether dimensions, cone angle,
+ * beam width, and global classification in meters for any Deadlock hero ability
+ * from Valve / Deadlock API `properties` cross-verified with hero-specific mechanics.
+ */
+export function resolveDeadlockAbilityMapRange(
+  props: Record<string, DeadlockRawAbilityProperty | undefined>,
+  heroNameOrKey?: string,
+  slotKey?: string
+): ResolvedAbilityMapRange {
+  const safeProps = props && typeof props === 'object' ? props : {};
+
+  // 0. Check curated hero+slot mechanical specification (for thrown grenades, physics projectiles, global ults, walls, tethers)
+  if (heroNameOrKey && slotKey) {
+    const hKey = resolveCanonicalDeadlockHeroKey(heroNameOrKey);
+    const sKey = normalizeAbilitySlotKey(slotKey);
+    const curated = DEADLOCK_CURATED_ABILITIES[`${hKey}:${sKey}`];
+    if (curated) {
+      if (curated.omit) {
+        return {};
+      }
+      // Pull live numeric updates from API props when present so balance patches stay live
+      const liveCast = parseDeadlockMeterProp(safeProps.AbilityCastRange);
+      const livePrimaryRadius =
+        parseDeadlockMeterProp(safeProps.Radius) ??
+        parseDeadlockMeterProp(safeProps.CaptureRadius) ??
+        parseDeadlockMeterProp(safeProps.ExplosionRadius) ??
+        parseDeadlockMeterProp(safeProps.ShockRadius) ??
+        parseDeadlockMeterProp(safeProps.HealRadius) ??
+        parseDeadlockMeterProp(safeProps.TimeWallWidth) ??
+        parseDeadlockMeterProp(safeProps.EscapeRange) ??
+        parseDeadlockMeterProp(safeProps.TetherBreakRange);
+      const liveCone = parseDeadlockAngleProp(safeProps);
+      const liveWidth = parseDeadlockWidthProp(safeProps);
+
+      if (curated.isGlobal) {
+        const secRad =
+          livePrimaryRadius && livePrimaryRadius.meters <= 60 && curated.secondaryRadius
+            ? Number(livePrimaryRadius.meters.toFixed(1))
+            : curated.secondaryRadius;
+        return {
+          rangeNumeric: DEADLOCK_MAP_DIAMETER_METERS,
+          rangeUnit: 'meters',
+          rangeDisplay: 'Global',
+          isGlobal: true,
+          secondaryRadius: secRad,
+          secondaryLabel: curated.secondaryLabel,
+          widthNumeric: liveWidth ?? curated.widthNumeric,
+          coneAngleDeg: liveCone ?? curated.coneAngleDeg,
+          officialShape: curated.shape,
+        };
+      }
+
+      const castVal =
+        liveCast && liveCast.meters > 2 && liveCast.meters <= 120 && curated.castRange && curated.shape !== 'wall'
+          ? Number(liveCast.meters.toFixed(1))
+          : curated.castRange;
+
+      if (typeof castVal === 'number' && castVal > 0) {
+        const cleanCast = Number(castVal.toFixed(1));
+        const secRad =
+          curated.secondaryRadius !== undefined &&
+          livePrimaryRadius &&
+          livePrimaryRadius.meters >= 1.5 &&
+          livePrimaryRadius.meters <= 70 &&
+          curated.shape !== 'ring' &&
+          curated.shape !== 'tether'
+            ? Number(livePrimaryRadius.meters.toFixed(1))
+            : curated.secondaryRadius;
+
+        return {
+          rangeNumeric: cleanCast,
+          rangeUnit: 'meters',
+          rangeDisplay: `${cleanCast}m`,
+          secondaryRadius: secRad,
+          secondaryLabel: curated.secondaryLabel,
+          widthNumeric: liveWidth ?? curated.widthNumeric,
+          coneAngleDeg: liveCone ?? curated.coneAngleDeg,
+          officialShape: curated.shape,
+        };
+      }
+    }
+  }
+
+  if (!props || typeof props !== 'object') return {};
+
+  let unlimitedSentinelMeters: number | undefined;
+  let primaryDistance: number | undefined;
+  let primaryRadius: number | undefined;
+
+  // 1. Check primary cast / dash / beam / projectile distance keys first
+  for (const key of DEADLOCK_PRIMARY_DISTANCE_KEYS) {
+    const parsed = parseDeadlockMeterProp(safeProps[key]);
+    if (!parsed) continue;
+    if (parsed.meters <= 120) {
+      primaryDistance = Number(parsed.meters.toFixed(1));
+      break;
+    }
+    if (parsed.meters >= 150 && unlimitedSentinelMeters === undefined) {
+      unlimitedSentinelMeters = parsed.meters;
+    }
+  }
+
+  // 2. Check primary AoE / effect radius keys
+  for (const key of DEADLOCK_PRIMARY_RADIUS_KEYS) {
+    const parsed = parseDeadlockMeterProp(safeProps[key]);
+    if (!parsed) continue;
+    if (parsed.meters <= 120) {
+      primaryRadius = Number(parsed.meters.toFixed(1));
+      break;
+    }
+  }
+
+  const coneAngleDeg = parseDeadlockAngleProp(safeProps);
+  const widthNumeric = parseDeadlockWidthProp(safeProps);
+
+  if (primaryDistance !== undefined) {
+    const hasDistinctSecondary =
+      primaryRadius !== undefined && Math.abs(primaryRadius - primaryDistance) >= 0.5;
+    return {
+      rangeNumeric: primaryDistance,
+      rangeUnit: 'meters',
+      rangeDisplay: `${primaryDistance}m`,
+      ...(hasDistinctSecondary
+        ? {
+            secondaryRadius: primaryRadius,
+            secondaryLabel: `${primaryRadius}m área`,
+            officialShape: coneAngleDeg ? 'cone' : 'target-aoe',
+          }
+        : coneAngleDeg
+          ? { coneAngleDeg, officialShape: 'cone' }
+          : {}),
+      ...(widthNumeric ? { widthNumeric } : {}),
+    };
+  }
+
+  if (primaryRadius !== undefined) {
+    return {
+      rangeNumeric: primaryRadius,
+      rangeUnit: 'meters',
+      rangeDisplay: `${primaryRadius}m`,
+      ...(coneAngleDeg ? { coneAngleDeg, officialShape: 'cone' } : {}),
+      ...(widthNumeric ? { widthNumeric } : {}),
+    };
+  }
+
+  // 3. Fallback scan ONLY over explicit meter-marked gameplay keys not on the non-gameplay blocklist
+  for (const [key, prop] of Object.entries(safeProps)) {
+    if (!/range|radius|length|distance/i.test(key)) continue;
+    if (DEADLOCK_NON_GAMEPLAY_RANGE_KEY.test(key)) continue;
+    const parsed = parseDeadlockMeterProp(prop);
+    if (!parsed || !parsed.explicitMeters) continue;
+    if (parsed.meters <= 120) {
+      const clean = Number(parsed.meters.toFixed(1));
+      return {
+        rangeNumeric: clean,
+        rangeUnit: 'meters',
+        rangeDisplay: `${clean}m`,
+        ...(coneAngleDeg ? { coneAngleDeg, officialShape: 'cone' } : {}),
+        ...(widthNumeric ? { widthNumeric } : {}),
+      };
+    }
+    if (parsed.meters >= 300 && unlimitedSentinelMeters === undefined) {
+      unlimitedSentinelMeters = parsed.meters;
+    }
+  }
+
+  // 4. True sniper / global sightline (e.g. Vindicta Assassinate 1000m)
+  if (unlimitedSentinelMeters !== undefined && unlimitedSentinelMeters >= 300) {
+    return {
+      rangeNumeric: DEADLOCK_MAP_DIAMETER_METERS,
+      rangeUnit: 'meters',
+      rangeDisplay: 'Global',
+      isGlobal: true,
+      widthNumeric: widthNumeric ?? 1.2,
+      officialShape: 'global-line',
+    };
+  }
+
+  return {};
 }
 
 export function getAbilityShapeMeta(shape: AbilityShape): AbilityShapeMeta {
   switch (shape) {
+    case 'target-aoe':
+      return {
+        shape: 'target-aoe',
+        label: 'Arremesso + Área',
+        shortLabel: 'Alvo+AoE',
+        description: 'Alcance de lançamento + zona de efeito posicionável no ponto de impacto',
+      };
+    case 'global-line':
+      return {
+        shape: 'global-line',
+        label: 'Global em Linha',
+        shortLabel: 'Global Linha',
+        description: 'Trajetória global de ponta a ponta do mapa (sniper ou projétil global)',
+      };
+    case 'global-target':
+      return {
+        shape: 'global-target',
+        label: 'Global no Mapa',
+        shortLabel: 'Global Mapa',
+        description: 'Efeito global em qualquer coordenada do mapa ou sobre todos os alvos',
+      };
     case 'dash':
       return {
         shape: 'dash',
         label: 'Investida',
         shortLabel: 'Investida',
-        description: 'Trajetória de avanço/deslocamento com ponto de chegada',
+        description: 'Trajetória de avanço ou teleporte com ponto de chegada e área de impacto',
       };
     case 'line':
       return {
         shape: 'line',
         label: 'Linha Reta',
         shortLabel: 'Linha',
-        description: 'Projétil ou feixe linear direcional (rotacionável 360°)',
+        description: 'Projétil ou feixe linear em escala real de largura (rotacionável 360°)',
       };
     case 'cone':
       return {
         shape: 'cone',
-        label: 'Cone',
+        label: 'Cone / Leque',
         shortLabel: 'Cone',
-        description: 'Alcance em leque/cone direcional à frente do herói',
+        description: 'Alcance em leque direcional com ângulo real da habilidade',
+      };
+    case 'ring':
+      return {
+        shape: 'ring',
+        label: 'Anel / Borda',
+        shortLabel: 'Anel',
+        description: 'Zona anelar com raio interno e borda externa de acerto',
+      };
+    case 'wall':
+      return {
+        shape: 'wall',
+        label: 'Muro / Barreira',
+        shortLabel: 'Muro',
+        description: 'Barreira perpendicular posicionável dentro do alcance de conjuração',
+      };
+    case 'tether':
+      return {
+        shape: 'tether',
+        label: 'Vínculo / Corrente',
+        shortLabel: 'Vínculo',
+        description: 'Alcance de conexão + raio máximo de quebra do vínculo',
       };
     case 'area':
     default:
       return {
         shape: 'area',
-        label: 'Área (AoE)',
+        label: 'Área no Herói',
         shortLabel: 'Área',
-        description: 'Alcance radial em torno do herói ou zona de efeito',
+        description: 'Alcance radial centrado no herói ou aura de efeito',
       };
   }
 }

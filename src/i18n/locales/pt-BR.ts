@@ -9,6 +9,7 @@ export const ptBRStrings: TranslationDictionary = {
   'nav.expandSidebar': 'Expandir painel lateral',
   'nav.language': 'Idioma',
   'nav.translations': 'Traduções',
+  'nav.apiStatus': 'Status APIs',
   'nav.footerCopy':
     'Atlas · Código aberto sob licença MIT · APIs públicas oficiais sem necessidade de API keys · Não afiliado à Riot Games ou Valve',
   'nav.footerSync': 'Sincronizar PC ↔ Celular & Cookies',
@@ -169,6 +170,33 @@ export const ptBRStrings: TranslationDictionary = {
     'Salve o arquivo exportado em src/i18n/locales/<code>.ts e adicione-o em src/i18n/index.ts para ativar o novo idioma.',
   'translations.translatedProgress': '{done} / {total} frases personalizadas',
   'translations.resetDraft': 'Limpar Rascunho',
+
+  // Real-Time API Diagnostics Panel
+  'diagnostics.title': 'Diagnóstico das APIs em Tempo Real',
+  'diagnostics.subtitle':
+    'Verificação ao vivo de integridade, código HTTP e latência (ms) das APIs conectadas — Riot, CommunityDragon, OP.GG, Deadlock e Steam.',
+  'diagnostics.kpiAvailability': 'Disponibilidade',
+  'diagnostics.kpiAvgLatency': 'Latência Média',
+  'diagnostics.kpiMode': 'Modo de Execução',
+  'diagnostics.kpiLastCheck': 'Última Leitura',
+  'diagnostics.modeServer': 'Servidor Proxy (/api)',
+  'diagnostics.modeStatic': 'Estático no Navegador',
+  'diagnostics.autoOn': 'Auto 30s: Ativo',
+  'diagnostics.autoOff': 'Auto 30s: Desligado',
+  'diagnostics.checking': 'Verificando...',
+  'diagnostics.recheckNow': 'Verificar Agora',
+  'diagnostics.colService': 'API / Host',
+  'diagnostics.colScope': 'Jogo',
+  'diagnostics.colStatus': 'Status',
+  'diagnostics.colHttp': 'HTTP',
+  'diagnostics.colLatency': 'Latência',
+  'diagnostics.statusOperational': 'Operacional',
+  'diagnostics.statusDegraded': 'Lenta / Degradada',
+  'diagnostics.statusFallback': 'Fallback CORS',
+  'diagnostics.statusOffline': 'Indisponível',
+  'diagnostics.errorFetch': 'Não foi possível concluir a verificação das APIs. Tente novamente.',
+  'diagnostics.footerNote':
+    'A latência é medida em tempo real sem cache (Cache-Control: no-store). No modo estático (GitHub Pages), a resolução Steam usa fallback automático pela Deadlock API.',
 };
 
 export const ptBRLocale: LocaleDefinition = {

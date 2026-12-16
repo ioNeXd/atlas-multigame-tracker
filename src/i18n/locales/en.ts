@@ -9,6 +9,7 @@ export const enStrings: TranslationDictionary = {
   'nav.expandSidebar': 'Expand sidebar',
   'nav.language': 'Language',
   'nav.translations': 'Translations',
+  'nav.apiStatus': 'API Status',
   'nav.footerCopy':
     'Atlas · Open-source under MIT License · Official public APIs with zero API keys · Not affiliated with Riot Games or Valve',
   'nav.footerSync': 'Sync PC ↔ Mobile & Cookies',
@@ -169,6 +170,33 @@ export const enStrings: TranslationDictionary = {
     'Drop the exported file into src/i18n/locales/<code>.ts and register it in src/i18n/index.ts to add your language.',
   'translations.translatedProgress': '{done} / {total} phrases customized',
   'translations.resetDraft': 'Clear Draft',
+
+  // Real-Time API Diagnostics Panel
+  'diagnostics.title': 'Real-Time API Diagnostics',
+  'diagnostics.subtitle':
+    'Live integrity and latency (ms) probes across all connected public APIs — Riot, CommunityDragon, OP.GG, Deadlock, and Steam.',
+  'diagnostics.kpiAvailability': 'Availability',
+  'diagnostics.kpiAvgLatency': 'Avg Latency',
+  'diagnostics.kpiMode': 'Execution Mode',
+  'diagnostics.kpiLastCheck': 'Last Check',
+  'diagnostics.modeServer': 'Server Proxy (/api)',
+  'diagnostics.modeStatic': 'Static Browser (Direct)',
+  'diagnostics.autoOn': 'Auto 30s: On',
+  'diagnostics.autoOff': 'Auto 30s: Off',
+  'diagnostics.checking': 'Checking...',
+  'diagnostics.recheckNow': 'Check Now',
+  'diagnostics.colService': 'API / Endpoint',
+  'diagnostics.colScope': 'Game',
+  'diagnostics.colStatus': 'Status',
+  'diagnostics.colHttp': 'HTTP',
+  'diagnostics.colLatency': 'Latency',
+  'diagnostics.statusOperational': 'Operational',
+  'diagnostics.statusDegraded': 'Slow / Degraded',
+  'diagnostics.statusFallback': 'CORS Fallback',
+  'diagnostics.statusOffline': 'Unavailable',
+  'diagnostics.errorFetch': 'Could not complete the live API status check. Try again.',
+  'diagnostics.footerNote':
+    'Latency is measured in real time per probe with no response cache (Cache-Control: no-store). In GitHub Pages static mode, Steam profile resolution automatically falls back to Deadlock API.',
 };
 
 export const enLocale: LocaleDefinition = {

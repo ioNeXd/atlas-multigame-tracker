@@ -9,6 +9,10 @@ import {
   shouldUseStaticClientFirst,
 } from './runtimeMode';
 import {
+  buildDiagnosticsReport,
+  classifyApiProbeHealth,
+} from './apiDiagnostics';
+import {
   TRANSLATION_KEYS,
   REGISTERED_LOCALES,
   generateLocaleFileSource,
@@ -47,6 +51,7 @@ import {
   computeRealWinrateTrend,
   computeRosterTiers,
   computeSquareStageSize,
+  computeTrueLineHalfWidthPct,
   computeTrueMapRadiusPct,
   computeZoomedTooltipPosition,
   detectTurningPoints,
@@ -87,7 +92,9 @@ import {
   projectDeadlockWorldCoords,
   rankApiProviders,
   resolveAccessibleThemeColors,
+  resolveDeadlockAbilityMapRange,
   resolveHeroTips,
+  resolveLolAbilityMapRange,
   resolveOfficialAbilityShape,
   resolveParticipantItem,
   resolvePreferredDisplayName,
@@ -1093,9 +1100,9 @@ test('buildAccountScopedMatches strictly uses real fetched livePlayerProfiles an
   assert.equal(dlComp.recentForm.length, 4);
 });
 
-test('Atlas exposes semantic version v0.8.9 and modular i18n registry with 100% EN & PT-BR coverage', () => {
-  assert.equal(ATLAS_VERSION, '0.8.9');
-  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.9');
+test('Atlas exposes semantic version v0.8.12 and modular i18n registry with 100% EN & PT-BR coverage', () => {
+  assert.equal(ATLAS_VERSION, '0.8.12');
+  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.12');
 
   const codes = REGISTERED_LOCALES.map((l) => l.code);
   assert.ok(codes.includes('pt-BR'));
@@ -2320,6 +2327,299 @@ test('partitionMatchParticipants splits teamA/teamB and computes exact maxDamage
   );
   assert.deepEqual(partitionMatchParticipants([]), { teamA: [], teamB: [], maxDamage: 1 });
 });
+
+test('all registered API providers enforce zero artificial offsets and preserve raw live metrics', () => {
+  for (const game of Object.values(BUILTIN_GAMES)) {
+    assert.ok(game.apiProviders.length >= 3, `${game.id} should expose multiple live API providers`);
+    const sampleEntry = game.tierList[0];
+    for (const provider of game.apiProviders) {
+      assert.equal(provider.winrateOffset, 0, `${game.id}:${provider.id} must have zero winrateOffset`);
+      assert.equal(provider.pickrateMultiplier, 1, `${game.id}:${provider.id} must have 1.0 pickrateMultiplier`);
+      assert.equal(provider.kdaMultiplier, 1, `${game.id}:${provider.id} must have 1.0 kdaMultiplier`);
+      const projected = applyPerspectiveToTierEntry(sampleEntry, provider);
+      assert.strictEqual(projected, sampleEntry, 'applyPerspectiveToTierEntry must be an exact no-op with zero offsets');
+    }
+  }
+  assert.equal(normalizeProviderId('meta_index', 'lol'), 'meta_index');
+  assert.equal(normalizeProviderId('community_dragon', 'lol'), 'community_dragon');
+  assert.equal(normalizeProviderId('eternus_meta', 'deadlock'), 'eternus_meta');
+  assert.equal(normalizeProviderId('steam_valve', 'deadlock'), 'steam_valve');
+});
+
+test('resolveLolAbilityMapRange and resolveDeadlockAbilityMapRange produce accurate 1:1 tactical map ranges across edge cases', () => {
+  // LoL: Riot sentinel corrections (Janna W uint32, TF Q 10000, Jhin R 25000, Darius Q 1)
+  assert.equal(resolveLolAbilityMapRange('Janna', 'W', '4294967295', [4294967295]).rangeNumeric, 550);
+  assert.equal(resolveLolAbilityMapRange('TwistedFate', 'Q', '10000', [10000]).rangeNumeric, 1450);
+  assert.equal(resolveLolAbilityMapRange('Jhin', 'R', '25000', [25000]).rangeNumeric, 3500);
+  assert.equal(resolveLolAbilityMapRange('Darius', 'Q', '1', [1]).rangeNumeric, 425);
+
+  // LoL: Multi-rank scaling uses max rank (never concatenates digits or clips to rank 1)
+  assert.equal(resolveLolAbilityMapRange('Nocturne', 'R', '2500/3250/4000', [2500, 3250, 4000]).rangeNumeric, 4000);
+  assert.equal(resolveLolAbilityMapRange('Swain', 'W', '5500/6000/6500/7000/7500').rangeNumeric, 7500);
+
+  // LoL: True globals flagged as isGlobal; tiny self-buffs (<=50u) & self-cast sentinels omitted
+  const karthusR = resolveLolAbilityMapRange('Karthus', 'R', '10000', [10000]);
+  assert.equal(karthusR.isGlobal, true);
+  assert.equal(karthusR.rangeDisplay, 'Global');
+  assert.equal(resolveLolAbilityMapRange('Blitzcrank', 'W', '1', [1]).rangeNumeric, undefined);
+  assert.equal(resolveLolAbilityMapRange('Aatrox', 'R', '25000', [25000]).rangeNumeric, undefined);
+
+  // Deadlock: Rejects CameraDistance, DistanceAboveGround, percentage postfixes, and unlimited aim sentinels
+  assert.equal(
+    resolveDeadlockAbilityMapRange({
+      DistanceAboveGround: { value: '1.0m' },
+      StompRange: { value: '16m', postfix: 'm' },
+    }).rangeNumeric,
+    16
+  );
+  assert.equal(
+    resolveDeadlockAbilityMapRange({
+      CameraDistance: { value: '250' },
+      PathLength: { value: '25m', postfix: 'm' },
+    }).rangeNumeric,
+    25
+  );
+  assert.equal(
+    resolveDeadlockAbilityMapRange({
+      CameraDistance: { value: '400' },
+      VacuumRadius: { value: '7m', postfix: 'm' },
+    }).rangeNumeric,
+    7
+  );
+  assert.equal(
+    resolveDeadlockAbilityMapRange({
+      FlyingItemCastRange: { value: '50', postfix: '%' },
+    }).rangeNumeric,
+    undefined
+  );
+  assert.equal(
+    resolveDeadlockAbilityMapRange({
+      AbilityCastRange: { value: '500m', postfix: 'm' },
+      Radius: { value: '4m', postfix: 'm' },
+    }).rangeNumeric,
+    4
+  );
+  const assassinate = resolveDeadlockAbilityMapRange({
+    Range: { value: '1000m', postfix: 'm' },
+    MaxSoundDistance: { value: '2000' },
+  });
+  assert.equal(assassinate.isGlobal, true);
+  assert.equal(assassinate.rangeDisplay, 'Global');
+
+  // True map radius scaling: no artificial 1.8% floor on 4m/7m Deadlock radii, and no 48% truncation on Swain W / Briar R
+  assert.equal(computeTrueMapRadiusPct(4, 'meters'), 0.73);
+  assert.equal(computeTrueMapRadiusPct(7, 'meters'), 1.28);
+  assert.equal(computeTrueMapRadiusPct(7500, 'units'), 50.44);
+  assert.equal(computeTrueMapRadiusPct(12000, 'units'), 80.7);
+});
+
+test('classifyApiProbeHealth and buildDiagnosticsReport accurately classify operational, slow, fallback, and offline APIs', () => {
+  assert.equal(classifyApiProbeHealth({ ok: true, httpStatus: 200, latencyMs: 145 }), 'operational');
+  assert.equal(classifyApiProbeHealth({ ok: true, httpStatus: 200, latencyMs: 1820 }), 'degraded');
+  assert.equal(classifyApiProbeHealth({ ok: false, httpStatus: 429, latencyMs: 210 }), 'offline');
+  assert.equal(classifyApiProbeHealth({ ok: true, httpStatus: 429, latencyMs: 210 }), 'degraded');
+  assert.equal(classifyApiProbeHealth({ ok: false, httpStatus: 503, latencyMs: 500 }), 'offline');
+  assert.equal(
+    classifyApiProbeHealth({ ok: false, httpStatus: null, latencyMs: null, isCorsFallback: true }),
+    'cors-fallback'
+  );
+
+  const report = buildDiagnosticsReport('server-proxy', [
+    {
+      id: 'riot_ddragon',
+      name: 'Riot Data Dragon',
+      providerGroup: 'Riot',
+      gameId: 'lol',
+      host: 'ddragon.leagueoflegends.com',
+      roleSummary: 'Patch',
+      status: 'operational',
+      httpStatus: 200,
+      latencyMs: 100,
+      corsOpen: true,
+      checkedAt: '2026-12-15T00:00:00Z',
+      detail: 'HTTP 200',
+    },
+    {
+      id: 'deadlock_api',
+      name: 'Deadlock API',
+      providerGroup: 'Deadlock',
+      gameId: 'deadlock',
+      host: 'api.deadlock-api.com',
+      roleSummary: 'Analytics',
+      status: 'degraded',
+      httpStatus: 200,
+      latencyMs: 1600,
+      corsOpen: true,
+      checkedAt: '2026-12-15T00:00:00Z',
+      detail: 'Slow',
+    },
+  ]);
+
+  assert.equal(report.totalApis, 2);
+  assert.equal(report.operationalCount, 1);
+  assert.equal(report.degradedCount, 1);
+  assert.equal(report.avgLatencyMs, 850);
+  assert.equal(report.overallStatus, 'degraded');
+});
+
+test('Deadlock hero ability resolver accurately handles Vindicta, globals, dual-range AoE, walls, tethers, and PT-BR aliases', () => {
+  // Vindicta 1 — Stake: thrown cast range (32m) + 9m capture/tether AoE (target-aoe)
+  const stake = resolveDeadlockAbilityMapRange(
+    { ChainLength: { value: '9m' }, CaptureRadius: { value: '9m' } },
+    'Vindicta',
+    '1'
+  );
+  assert.equal(stake.officialShape, 'target-aoe');
+  assert.equal(stake.rangeNumeric, 32);
+  assert.equal(stake.secondaryRadius, 9);
+
+  // Vindicta 2 — Flight: vertical mobility self-buff omitted from horizontal range rings
+  const flight = resolveDeadlockAbilityMapRange(
+    { FlyingItemCastRange: { value: '50', postfix: '%' } },
+    'hero_hornet',
+    '2'
+  );
+  assert.equal(flight.rangeNumeric, undefined);
+
+  // Vindicta 3 — Crow Familiar: selectable 45m projectile with 4m bounce splash
+  const crow = resolveDeadlockAbilityMapRange(
+    { VisualSplashRadius: { value: '4m' } },
+    'Vindicta',
+    '3'
+  );
+  assert.equal(crow.officialShape, 'line');
+  assert.equal(crow.rangeNumeric, 45);
+  assert.equal(crow.secondaryRadius, 4);
+
+  // Vindicta 4 — Assassinate: true thin global sniper line (never a 24m-wide brick)
+  const snipe = resolveDeadlockAbilityMapRange(
+    { Range: { value: '1000m', postfix: 'm' } },
+    'Vindicta',
+    '4 (ULT)'
+  );
+  assert.equal(snipe.isGlobal, true);
+  assert.equal(snipe.officialShape, 'global-line');
+  assert.ok(computeTrueLineHalfWidthPct(snipe.widthNumeric, 'meters', true) <= 0.45);
+
+  // Mirage (PT-BR "Miragem" / class_name "hero_mirage") 4 — Traveler: Global minimap teleport
+  const traveler = resolveDeadlockAbilityMapRange(
+    { SearchRadius: { value: '30m' } },
+    'Miragem',
+    '4 (ULT)'
+  );
+  assert.equal(traveler.isGlobal, true);
+  assert.equal(traveler.officialShape, 'global-target');
+
+  // Grey Talon (PT-BR "Garra Cinza" / "hero_orion") 4 — Guided Owl: Global target + 12m explosion
+  const owl = resolveDeadlockAbilityMapRange(
+    { ExplosionRadius: { value: '12m' } },
+    'Garra Cinza',
+    '4 (ULT)'
+  );
+  assert.equal(owl.isGlobal, true);
+  assert.equal(owl.officialShape, 'global-target');
+  assert.equal(owl.secondaryRadius, 12);
+
+  // Paige (PT-BR "Gina" / "hero_bookworm") 4 — Rallying Charge: Global cavalry wave
+  const charge = resolveDeadlockAbilityMapRange(
+    { AbilityCastRange: { value: '600m' }, AllyRadius: { value: '4m' } },
+    'Gina',
+    '4 (ULT)'
+  );
+  assert.equal(charge.isGlobal, true);
+  assert.equal(charge.officialShape, 'global-line');
+
+  // Paradox ("Paradoxa") 2 — Time Wall: 12m cast + 8m perpendicular wall
+  const timeWall = resolveDeadlockAbilityMapRange(
+    { AbilityCastRange: { value: '200[m]' }, TimeWallWidth: { value: '8m' } },
+    'Paradoxa',
+    '2'
+  );
+  assert.equal(timeWall.officialShape, 'wall');
+  assert.equal(timeWall.rangeNumeric, 12);
+  assert.equal(timeWall.secondaryRadius, 8);
+
+  // Lady Geist 2 — Life Drain: 18m cast + 28m tether break
+  const drain = resolveDeadlockAbilityMapRange(
+    { AbilityCastRange: { value: '18m' }, MaxRange: { value: '28m' } },
+    'Lady Geist',
+    '2'
+  );
+  assert.equal(drain.officialShape, 'tether');
+  assert.equal(drain.rangeNumeric, 18);
+  assert.equal(drain.secondaryRadius, 28);
+
+  // Haze ("Bruma") 1 — Sleep Dagger: selectable 40m line despite empty API props
+  const sleepDagger = resolveDeadlockAbilityMapRange({}, 'Bruma', '1');
+  assert.equal(sleepDagger.officialShape, 'line');
+  assert.equal(sleepDagger.rangeNumeric, 40);
+
+  // Silver ("Prata") 1 — Slam Fire: bogus 1m self-buff omitted
+  assert.equal(
+    resolveDeadlockAbilityMapRange({ AbilityCastRange: { value: '1[m]' } }, 'Prata', '1').rangeNumeric,
+    undefined
+  );
+});
+
+test('League of Legends ability resolver accurately maps globals, dual-range AoE, rings, walls, tethers, cones, and sniper widths', () => {
+  // True globals
+  const gpR = resolveLolAbilityMapRange('Gangplank', 'R', '30000', [30000]);
+  assert.equal(gpR.isGlobal, true);
+  assert.equal(gpR.officialShape, 'global-target');
+  assert.equal(gpR.secondaryRadius, 580);
+
+  const asheR = resolveLolAbilityMapRange('Ashe', 'R', '25000', [25000]);
+  assert.equal(asheR.isGlobal, true);
+  assert.equal(asheR.officialShape, 'global-line');
+
+  const melR = resolveLolAbilityMapRange('Mel', 'R', '25000', [25000]);
+  assert.equal(melR.isGlobal, true);
+  assert.equal(melR.officialShape, 'global-target');
+
+  // Rings, Walls, Tethers, Target-AoE, Cones, and Patch 26.24 Zaahen
+  const dariusQ = resolveLolAbilityMapRange('Darius', 'Q', '1', [1]);
+  assert.equal(dariusQ.officialShape, 'ring');
+  assert.equal(dariusQ.rangeNumeric, 425);
+  assert.equal(dariusQ.secondaryRadius, 220);
+
+  const luxE = resolveLolAbilityMapRange('Lux', 'E', '1100', [1100]);
+  assert.equal(luxE.officialShape, 'target-aoe');
+  assert.equal(luxE.rangeNumeric, 1100);
+  assert.equal(luxE.secondaryRadius, 310);
+
+  const aniviaW = resolveLolAbilityMapRange('Anivia', 'W', '1000', [1000]);
+  assert.equal(aniviaW.officialShape, 'wall');
+  assert.equal(aniviaW.secondaryRadius, 800);
+
+  const karmaW = resolveLolAbilityMapRange('Karma', 'W', '675', [675]);
+  assert.equal(karmaW.officialShape, 'tether');
+  assert.equal(karmaW.secondaryRadius, 1000);
+
+  const jhinR = resolveLolAbilityMapRange('Jhin', 'R', '25000', [25000]);
+  assert.equal(jhinR.officialShape, 'cone');
+  assert.equal(jhinR.rangeNumeric, 3500);
+  assert.equal(jhinR.coneAngleDeg, 60);
+
+  const mfR = resolveLolAbilityMapRange('MissFortune', 'R', '400', [400]);
+  assert.equal(mfR.officialShape, 'cone');
+  assert.equal(mfR.rangeNumeric, 1450);
+  assert.equal(mfR.coneAngleDeg, 30);
+
+  const zaahenE = resolveLolAbilityMapRange('Zaahen', 'E', '25000', [25000]);
+  assert.equal(zaahenE.officialShape, 'dash');
+  assert.equal(zaahenE.rangeNumeric, 375);
+
+  // True narrow sniper width (Caitlyn R 90u -> 0.30% half-width, NOT inflated 2.2%)
+  const caitR = resolveLolAbilityMapRange('Caitlyn', 'R', '3500', [3500]);
+  assert.equal(computeTrueLineHalfWidthPct(caitR.widthNumeric, 'units', false), 0.3);
+  // Every shape metadata label exists
+  assert.equal(getAbilityShapeMeta('target-aoe').shortLabel, 'Alvo+AoE');
+  assert.equal(getAbilityShapeMeta('wall').shortLabel, 'Muro');
+  assert.equal(getAbilityShapeMeta('ring').shortLabel, 'Anel');
+  assert.equal(getAbilityShapeMeta('tether').shortLabel, 'Vínculo');
+});
+
+
 
 
 

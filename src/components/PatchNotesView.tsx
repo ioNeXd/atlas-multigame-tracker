@@ -28,6 +28,7 @@ interface PatchNotesViewProps {
   game: GameAdapter;
   liveCatalog: LiveGameCatalog | null;
   liveSync: LiveSyncResult | null;
+  isSyncing?: boolean;
 }
 
 const PATCHES_PER_PAGE = 5;
@@ -40,7 +41,12 @@ function getFallbackOfficialPatchUrl(gameId: string): string {
   return 'https://store.steampowered.com/news/app/1422450';
 }
 
-export const PatchNotesView = memo(function PatchNotesView({ game, liveCatalog, liveSync }: PatchNotesViewProps) {
+export const PatchNotesView = memo(function PatchNotesView({
+  game,
+  liveCatalog,
+  liveSync,
+  isSyncing = false,
+}: PatchNotesViewProps) {
   const [patchPage, setPatchPage] = useState(1);
   const [newsPage, setNewsPage] = useState(1);
   const [expandedPatchId, setExpandedPatchId] = useState<string | null>(null);
@@ -54,8 +60,8 @@ export const PatchNotesView = memo(function PatchNotesView({ game, liveCatalog, 
   }, [game.id]);
 
   const roster: TierEntry[] = useMemo(
-    () => (liveCatalog?.heroes?.length ? liveCatalog.heroes : game.tierList),
-    [liveCatalog?.heroes, game.tierList]
+    () => liveCatalog?.heroes ?? [],
+    [liveCatalog?.heroes]
   );
 
   const heroNames = useMemo(() => roster.map((h) => h.name), [roster]);
@@ -69,25 +75,18 @@ export const PatchNotesView = memo(function PatchNotesView({ game, liveCatalog, 
     return map;
   }, [roster]);
 
-  const patches: LivePatchDetail[] = useMemo(() => {
-    if (liveCatalog?.patches && liveCatalog.patches.length > 0) {
-      return liveCatalog.patches;
-    }
-    return game.patchNotes.map((p, idx) => ({
-      id: `fallback-${idx}`,
-      version: p.version,
-      dateLabel: p.dateLabel,
-      headline: p.headline,
-      highlights: p.changes.map((c) => `${c.target} (${c.category}): ${c.summary} [${c.delta}]`),
-      url: getFallbackOfficialPatchUrl(game.id),
-    }));
-  }, [liveCatalog?.patches, game.patchNotes, game.id]);
+  const patches: LivePatchDetail[] = useMemo(
+    () => liveCatalog?.patches ?? [],
+    [liveCatalog?.patches]
+  );
 
   const newsFeed: GameNewsItem[] = useMemo(() => {
     if (liveCatalog?.news && liveCatalog.news.length > 0) return liveCatalog.news;
     if (liveSync?.officialNews && liveSync.officialNews.length > 0) return liveSync.officialNews;
-    return game.news;
-  }, [liveCatalog?.news, liveSync?.officialNews, game.news]);
+    return [];
+  }, [liveCatalog?.news, liveSync?.officialNews]);
+
+  void isSyncing;
 
   const totalPatchPages = Math.max(1, Math.ceil(patches.length / PATCHES_PER_PAGE));
   const safePatchPage = Math.min(patchPage, totalPatchPages);

@@ -243,9 +243,14 @@ export const GameHub = memo(function GameHub({
   const currentSync = liveSync?.gameId === game.id ? liveSync : null;
 
   const allHeroes = useMemo(
-    () => (currentCatalog?.heroes?.length ? currentCatalog.heroes : game.tierList),
-    [currentCatalog?.heroes, game.tierList]
+    () => currentCatalog?.heroes ?? [],
+    [currentCatalog?.heroes]
   );
+
+  const liveSelectedHero = useMemo(() => {
+    if (!selectedHero) return null;
+    return allHeroes.find((h) => h.id === selectedHero.id) ?? selectedHero;
+  }, [selectedHero, allHeroes]);
 
   const handleInspectHeroByName = useCallback(
     (heroName: string) => {
@@ -293,20 +298,21 @@ export const GameHub = memo(function GameHub({
     ? patchText
     : `Patch ${patchText}`;
 
-  const entityCount = currentCatalog?.heroes?.length ?? currentSync?.entityCount ?? game.tierList.length;
+  const entityCount = currentCatalog?.heroes?.length ?? currentSync?.entityCount ?? 0;
   const itemCount = currentCatalog?.items?.length ?? 0;
 
   return (
     <div className="space-y-6">
       {/* When inspecting a specific Hero, render the dedicated Hero Detail Page with Builds & Path */}
-      {selectedHero ? (
-        <div key={`${game.id}:hero:${selectedHero.id}`} className="animate-tab-panel-in">
+      {liveSelectedHero ? (
+        <div key={`${game.id}:hero:${liveSelectedHero.id}`} className="animate-tab-panel-in">
           <Suspense fallback={<SubViewFallback />}>
             <HeroDetailView
-              key={`${game.id}:${selectedHero.id}`}
+              key={`${game.id}:${liveSelectedHero.id}`}
               game={game}
-              hero={selectedHero}
+              hero={liveSelectedHero}
               allHeroes={allHeroes}
+              activeProvider={activeProvider}
               catalogItems={currentCatalog?.items}
               runeTrees={currentCatalog?.runeTrees}
               ddragonVersion={ddragonVersion}
@@ -493,6 +499,7 @@ export const GameHub = memo(function GameHub({
                     game={game}
                     liveCatalog={currentCatalog}
                     activeProvider={activeProvider}
+                    isSyncing={syncing}
                     ddragonVersion={ddragonVersion}
                     onSelectHero={handleSelectHero}
                   />
@@ -518,6 +525,7 @@ export const GameHub = memo(function GameHub({
                     game={game}
                     liveHeroes={allHeroes}
                     activeProvider={activeProvider}
+                    isSyncing={syncing}
                     ddragonVersion={ddragonVersion}
                     onSelectHero={handleSelectHero}
                   />
@@ -532,7 +540,12 @@ export const GameHub = memo(function GameHub({
                   />
                 )}
                 {activeTab === 'patches' && (
-                  <PatchNotesView game={game} liveCatalog={currentCatalog} liveSync={currentSync} />
+                  <PatchNotesView
+                    game={game}
+                    liveCatalog={currentCatalog}
+                    liveSync={currentSync}
+                    isSyncing={syncing}
+                  />
                 )}
               </Suspense>
             </div>

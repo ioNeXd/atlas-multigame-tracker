@@ -23,6 +23,7 @@ import {
   searchDeadlockPlayers,
   searchLolPlayers,
 } from './src/lib/gameApiEngine.ts';
+import { probeAllUpstreamApis } from './src/lib/apiDiagnostics.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -151,6 +152,16 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.get('/api/diagnostics/status', async (_req, res) => {
+  try {
+    const report = await probeAllUpstreamApis('server-proxy');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(report);
+  } catch (err) {
+    sendApiError(res, err, 'Falha ao executar diagnóstico das APIs');
+  }
+});
+
 // =============================================================================
 // LEAGUE OF LEGENDS API ROUTES
 // =============================================================================
@@ -179,7 +190,8 @@ app.get('/api/games/lol/leaderboard/:region', async (req, res) => {
 
 app.get('/api/games/lol/hero/:key', async (req, res) => {
   try {
-    const detail = await getLolHeroDetail(String(req.params.key || ''));
+    const provider = typeof req.query.provider === 'string' ? req.query.provider : 'riot_ddragon';
+    const detail = await getLolHeroDetail(String(req.params.key || ''), provider);
     setApiCacheHeaders(res, { maxAge: 300, swr: 600 });
     res.json(detail);
   } catch (err) {
@@ -270,7 +282,8 @@ app.get('/api/games/deadlock/leaderboard/:region', async (req, res) => {
 
 app.get('/api/games/deadlock/hero/:id', async (req, res) => {
   try {
-    const detail = await getDeadlockHeroDetail(String(req.params.id || ''));
+    const provider = typeof req.query.provider === 'string' ? req.query.provider : 'deadlock_api';
+    const detail = await getDeadlockHeroDetail(String(req.params.id || ''), provider);
     setApiCacheHeaders(res, { maxAge: 300, swr: 600 });
     res.json(detail);
   } catch (err) {

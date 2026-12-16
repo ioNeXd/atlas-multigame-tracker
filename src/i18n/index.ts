@@ -33,6 +33,7 @@ export function getTranslationKeySection(key: TranslationKey): TranslationSectio
     'map',
     'accounts',
     'translations',
+    'diagnostics',
   ];
   return valid.includes(prefix) ? prefix : 'nav';
 }

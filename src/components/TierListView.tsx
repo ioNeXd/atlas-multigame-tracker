@@ -20,6 +20,7 @@ interface TierListViewProps {
   game: GameAdapter;
   liveCatalog: LiveGameCatalog | null;
   activeProvider: ApiProviderConfig;
+  isSyncing?: boolean;
   ddragonVersion?: string;
   onSelectHero: (hero: TierEntry) => void;
 }
@@ -53,6 +54,7 @@ export const TierListView = memo(function TierListView({
   game,
   liveCatalog,
   activeProvider,
+  isSyncing = false,
   ddragonVersion,
   onSelectHero,
 }: TierListViewProps) {
@@ -66,7 +68,7 @@ export const TierListView = memo(function TierListView({
   const [showAll, setShowAll] = useState(false);
   const [formulaTooltipOpen, setFormulaTooltipOpen] = useState(false);
 
-  const sourceHeroes = liveCatalog?.heroes?.length ? liveCatalog.heroes : game.tierList;
+  const sourceHeroes = liveCatalog?.heroes ?? [];
 
   const availableFunctions = useMemo(() => {
     if (liveCatalog?.functions && liveCatalog.functions.length > 0) {
@@ -414,7 +416,11 @@ export const TierListView = memo(function TierListView({
                     colSpan={10}
                     className="px-5 py-10 text-center text-sm text-slate-500 dark:text-slate-400"
                   >
-                    Nenhum personagem encontrado com os filtros atuais.
+                    {isSyncing && sourceHeroes.length === 0
+                      ? `Sincronizando Tier List ao vivo (${activeProvider.shortName})...`
+                      : sourceHeroes.length === 0
+                        ? `Nenhum dado da Tier List retornado pela API (${activeProvider.shortName}). Clique em "Sincronizar" acima para tentar novamente.`
+                        : 'Nenhum personagem encontrado com os filtros atuais.'}
                   </td>
                 </tr>
               ) : (

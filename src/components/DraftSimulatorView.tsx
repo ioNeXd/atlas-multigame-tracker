@@ -8,6 +8,7 @@ interface DraftSimulatorViewProps {
   game: GameAdapter;
   liveHeroes?: TierEntry[];
   activeProvider: ApiProviderConfig;
+  isSyncing?: boolean;
   ddragonVersion?: string;
   onSelectHero?: (hero: TierEntry) => void;
 }
@@ -16,10 +17,11 @@ export function DraftSimulatorView({
   game,
   liveHeroes,
   activeProvider,
+  isSyncing = false,
   ddragonVersion,
   onSelectHero,
 }: DraftSimulatorViewProps) {
-  const sourceRoster = liveHeroes && liveHeroes.length > 0 ? liveHeroes : game.tierList;
+  const sourceRoster = liveHeroes ?? [];
 
   const roster = useMemo(
     () => sourceRoster.map((e) => applyPerspectiveToTierEntry(e, activeProvider)),
@@ -94,6 +96,16 @@ export function DraftSimulatorView({
   };
 
   const enemyProb = Number((100 - evaluation.allyWinProbability).toFixed(1));
+
+  if (roster.length === 0) {
+    return (
+      <div className="surface-card rounded-xl border p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+        {isSyncing
+          ? `Sincronizando elenco oficial ao vivo (${activeProvider.shortName})...`
+          : `Nenhum personagem retornado pela API (${activeProvider.shortName}). Clique em "Sincronizar" acima para recarregar.`}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

@@ -22,6 +22,7 @@ import {
 import { buildCatalogItemMap, computeDeadlockLevelStats, resolveHeroTips } from '../lib/analytics';
 import { fetchLiveHeroDetail } from '../lib/gameRegistry';
 import type {
+  ApiProviderConfig,
   CatalogItem,
   GameAdapter,
   LiveHeroBuildGroup,
@@ -37,6 +38,7 @@ interface HeroDetailViewProps {
   game: GameAdapter;
   hero: TierEntry;
   allHeroes: TierEntry[];
+  activeProvider?: ApiProviderConfig;
   catalogItems?: CatalogItem[];
   runeTrees?: RuneTreeInfo[];
   ddragonVersion?: string;
@@ -50,6 +52,7 @@ export function HeroDetailView({
   game,
   hero,
   allHeroes,
+  activeProvider,
   catalogItems,
   runeTrees,
   ddragonVersion,
@@ -141,7 +144,7 @@ export function HeroDetailView({
     setPinnedAbilityIdx(null);
     setFailedVideos({});
 
-    fetchLiveHeroDetail(game.id, heroKeyParam)
+    fetchLiveHeroDetail(game.id, heroKeyParam, activeProvider?.id)
       .then((res) => {
         if (!cancelled) {
           setDetail(res);
@@ -161,7 +164,7 @@ export function HeroDetailView({
     return () => {
       cancelled = true;
     };
-  }, [game.id, heroKeyParam]);
+  }, [game.id, heroKeyParam, activeProvider?.id]);
 
   // Close hero switcher dropdown on outside click
   useEffect(() => {

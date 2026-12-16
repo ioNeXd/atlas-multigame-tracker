@@ -21,6 +21,8 @@ import {
   parsePatchBalanceChanges,
   parseSteamCommunityProfileXml,
   projectDeadlockObjectivePosition,
+  resolveDeadlockAbilityMapRange,
+  resolveLolAbilityMapRange,
   resolvePreferredDisplayName,
   shouldCacheDeadlockCatalog,
   steamAccountIdToProfileUrl,
@@ -68,7 +70,9 @@ export class ApiEngineError extends Error {
   }
 }
 
-const IS_BROWSER = typeof window !== 'undefined';
+function isBrowserRuntime(): boolean {
+  return typeof window !== 'undefined';
+}
 
 const apiCache = createBoundedTtlCache<unknown>(450);
 const engineInFlight = new Map<string, Promise<unknown>>();
@@ -99,10 +103,11 @@ async function safeFetchJson(
   if (parsed.protocol !== 'https:' || !ALLOWED_EXTERNAL_HOSTS.has(parsed.hostname)) {
     throw new Error('Blocked external host');
   }
-  if (IS_BROWSER && !isBrowserCorsHost(parsed.hostname)) {
+  const browserMode = isBrowserRuntime();
+  if (browserMode && !isBrowserCorsHost(parsed.hostname)) {
     throw new Error('Skipped non-CORS host in static browser mode');
   }
-  const effectiveTimeoutMs = IS_BROWSER ? Math.max(timeoutMs, 11000) : timeoutMs;
+  const effectiveTimeoutMs = browserMode ? Math.max(timeoutMs, 11000) : timeoutMs;
   const maxAttempts = Math.max(1, retries + 1);
   let lastError: unknown;
 
@@ -110,7 +115,7 @@ async function safeFetchJson(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
     try {
-      const headers: Record<string, string> = IS_BROWSER
+      const headers: Record<string, string> = browserMode
         ? { Accept: 'application/json' }
         : { Accept: 'application/json', 'User-Agent': 'Atlas-OpenStats/2.0' };
       const res = await fetch(parsed.toString(), {
@@ -1252,20 +1257,31 @@ export async function getLolLeaderboard(
 }
 
 
-export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDetail> {
+export async function getLolHeroDetail(
+  rawKeyInput: string,
+  provider = 'riot_ddragon'
+): Promise<LiveHeroDetail> {
   const rawKey = String(rawKeyInput || '').trim();
   if (!/^[A-Za-z0-9_]+$/.test(rawKey)) {
     throw new ApiEngineError(400, 'Identificador de campeão inválido');
   }
 
-  const cacheKey = `lol:hero:${rawKey.toLowerCase()}`;
+  const normalizedProvider = normalizeProviderId(provider, 'lol');
+  const opggTierParam =
+    normalizedProvider === 'meta_index'
+      ? 'master_plus'
+      : normalizedProvider === 'community_dragon'
+        ? 'platinum_plus'
+        : 'emerald_plus';
+
+  const cacheKey = `lol:hero:${normalizedProvider}:${rawKey.toLowerCase()}`;
   const cached = getCached<LiveHeroDetail>(cacheKey);
   if (cached) {
     return cached;
   }
 
   return withInFlight(cacheKey, async () => {
-    const catalog = await getLolCatalog();
+    const catalog = await getLolCatalog(false, normalizedProvider);
     const version = catalog.fullVersion;
     // Match exact Data Dragon casing (e.g. "ahri" -> "Ahri", "leesin" -> "LeeSin")
     const matched = catalog.heroes.find(
@@ -1295,7 +1311,7 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
 
     const fetchOpggChampionPos = (champNumId: number, pos: string) =>
       safeFetchJson(
-        `https://lol-api-champion.op.gg/api/global/champions/ranked/${champNumId}/${encodeURIComponent(pos)}?tier=emerald_plus`,
+        `https://lol-api-champion.op.gg/api/global/champions/ranked/${champNumId}/${encodeURIComponent(pos)}?tier=${opggTierParam}`,
         8000
       )
         .then((res) => res as OpggChampMetaPayloadRaw)
@@ -1329,6 +1345,7 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
               cooldownBurn: string;
               costBurn: string;
               rangeBurn: string;
+              range?: number[];
               effectBurn?: Array<string | null>;
               image: { full: string };
             }>;
@@ -1465,14 +1482,14 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
         scalingNotes: extractLolScalingNotes(cdragonObj?.passive?.description || c.passive.description),
       },
       ...c.spells.map((s, idx) => {
-        const firstRangeNum = s.rangeBurn
-          ? Number(String(s.rangeBurn).split('/')[0]?.replace(/[^\d.]/g, ''))
-          : NaN;
-        const validRange =
-          Number.isFinite(firstRangeNum) && firstRangeNum > 0 && firstRangeNum <= 25000
-            ? firstRangeNum
-            : undefined;
-        const spellKeyLower = (keyLabels[idx] ?? '').toLowerCase();
+        const spellKeyLabel = keyLabels[idx] ?? `H${idx + 1}`;
+        const resolvedRange = resolveLolAbilityMapRange(
+          c.id,
+          spellKeyLabel,
+          s.rangeBurn,
+          s.range
+        );
+        const spellKeyLower = spellKeyLabel.toLowerCase();
         const cdSpell =
           cdragonSpells.find((cs) => (cs.spellKey || '').toLowerCase() === spellKeyLower) ??
           cdragonSpells[idx];
@@ -1485,7 +1502,9 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
         if (s.costBurn && s.costBurn !== '0') {
           spellStats.push({ label: `Custo (${c.partype || 'Mana'})`, value: s.costBurn });
         }
-        if (s.rangeBurn && s.rangeBurn !== '0') {
+        if (resolvedRange.rangeDisplay) {
+          spellStats.push({ label: 'Alcance', value: resolvedRange.rangeDisplay });
+        } else if (s.rangeBurn && s.rangeBurn !== '0' && Number(s.rangeBurn) > 50 && Number(s.rangeBurn) <= 15000) {
           spellStats.push({ label: 'Alcance', value: `${s.rangeBurn} unid.` });
         }
 
@@ -1534,14 +1553,20 @@ export async function getLolHeroDetail(rawKeyInput: string): Promise<LiveHeroDet
         );
 
         return {
-          key: keyLabels[idx] ?? `H${idx + 1}`,
+          key: spellKeyLabel,
           name: s.name,
           iconUrl: `https://ddragon.leagueoflegends.com/cdn/${version}/img/spell/${s.image.full}`,
           cooldown: s.cooldownBurn ? `${s.cooldownBurn}s` : undefined,
           cost: s.costBurn && s.costBurn !== '0' ? s.costBurn : 'Sem custo',
-          range: s.rangeBurn,
-          rangeNumeric: validRange,
-          rangeUnit: validRange ? ('units' as const) : undefined,
+          range: resolvedRange.rangeDisplay,
+          rangeNumeric: resolvedRange.rangeNumeric,
+          rangeUnit: resolvedRange.rangeUnit,
+          isGlobalRange: resolvedRange.isGlobal,
+          secondaryRadius: resolvedRange.secondaryRadius,
+          secondaryLabel: resolvedRange.secondaryLabel,
+          widthNumeric: resolvedRange.widthNumeric,
+          coneAngleDeg: resolvedRange.coneAngleDeg,
+          officialShape: resolvedRange.officialShape,
           videoUrl: resolveCdragonVideo(cdSpell?.abilityVideoPath),
           summary: stripMarkupSafe(s.description),
           stats: spellStats,
@@ -2025,7 +2050,7 @@ export async function getDeadlockCatalog(
       ? getCached<PromiseSettledResult<unknown>[]>(staticBundleKey)
       : null;
 
-    const assetTimeoutMs = IS_BROWSER ? 18000 : 10000;
+    const assetTimeoutMs = isBrowserRuntime() ? 18000 : 10000;
     const staticBundlePromise = cachedStaticBundle
       ? Promise.resolve(cachedStaticBundle)
       : Promise.allSettled([
@@ -2046,7 +2071,7 @@ export async function getDeadlockCatalog(
             0
           ),
           safeFetchJson('https://store.steampowered.com/api/appdetails?appids=1422450', 7000, 0),
-          IS_BROWSER
+          isBrowserRuntime()
             ? Promise.resolve([])
             : safeFetchJson('https://api.deadlock-api.com/v1/matches/recently-fetched', 8000),
           safeFetchJson('https://api.deadlock-api.com/v1/assets/ranks', 9000),
@@ -2206,7 +2231,6 @@ export async function getDeadlockCatalog(
     const totalShots = (st?.total_shots_hit || 0) + (st?.total_shots_missed || 0);
     const accuracyPct =
       totalShots > 0 ? Number((((st?.total_shots_hit || 0) / totalShots) * 100).toFixed(1)) : undefined;
-    const avgNetWorth = matches > 0 ? Math.round((st!.total_net_worth || 0) / matches) : 34000;
 
     const primaryFunction = DEADLOCK_TYPE_TO_PT[(h.hero_type || '').toLowerCase()] ?? 'Lutador';
     const functions = [primaryFunction, ...(h.tags || []).slice(0, 2)];
@@ -2237,11 +2261,11 @@ export async function getDeadlockCatalog(
       functions,
       portraitUrl: h.images?.icon_hero_card_webp || h.images?.icon_hero_card || h.images?.icon_image_small_webp,
       splashUrl: h.images?.background_image_webp || h.images?.background_image,
-      tier: computed?.tier ?? 'B',
-      tierScore: computed?.tierScore ?? 55,
+      tier: computed?.tier ?? 'C',
+      tierScore: computed?.tierScore ?? 0,
       winRate,
       pickRate,
-      banOrPriorityRate: Number(Math.min(98, pickRate * 1.15).toFixed(1)),
+      banOrPriorityRate: 0,
       kda,
       avgDamage,
       avgDamageTaken,
@@ -2249,9 +2273,9 @@ export async function getDeadlockCatalog(
       avgLastHits,
       avgDenies,
       accuracyPct,
-      avgResourcePerMin: Math.round(avgNetWorth / 32),
+      avgResourcePerMin: 0,
       matchesSampled: matches,
-      trend: Number(((winRate - 50) * 0.45).toFixed(1)),
+      trend: 0,
       counters: topCounters,
       synergies: topSynergies,
       avatarHue: (h.id * 47) % 360,
@@ -3321,10 +3345,10 @@ export async function getDeadlockCatalog(
   };
 
   if (shouldCacheDeadlockCatalog(heroes.length, items.length)) {
-    setCached('deadlock:rawCounters', countersByHero, 20 * 60 * 1000);
-    setCached('deadlock:rawSynergies', synergiesByHero, 20 * 60 * 1000);
+    setCached(`deadlock:rawCounters:${normalizedProvider}`, countersByHero, 20 * 60 * 1000);
+    setCached(`deadlock:rawSynergies:${normalizedProvider}`, synergiesByHero, 20 * 60 * 1000);
     setCached('deadlock:rawHeroes', heroById, 20 * 60 * 1000);
-    setCached('deadlock:heroStatsRaw', heroStatById, 20 * 60 * 1000);
+    setCached(`deadlock:heroStatsRaw:${normalizedProvider}`, heroStatById, 20 * 60 * 1000);
     if (weaponItemByClass.size > 0) {
       setCached('deadlock:weaponItems', weaponItemByClass, 20 * 60 * 1000);
     }
@@ -3364,33 +3388,47 @@ export async function getDeadlockLeaderboard(
 }
 
 
-export async function getDeadlockHeroDetail(rawIdInput: string | number): Promise<LiveHeroDetail> {
+export async function getDeadlockHeroDetail(
+  rawIdInput: string | number,
+  provider = 'deadlock_api'
+): Promise<LiveHeroDetail> {
   const rawId = String(rawIdInput || '').trim();
   const numericId = Number(rawId);
   if (!Number.isInteger(numericId) || numericId <= 0) {
     throw new ApiEngineError(400, 'ID de herói Deadlock inválido');
   }
 
-  const cacheKey = `deadlock:hero:${numericId}`;
+  const normalizedProvider = normalizeProviderId(provider, 'deadlock');
+  const badgeFilterQuery =
+    normalizedProvider === 'eternus_meta'
+      ? '?min_average_badge=90'
+      : normalizedProvider === 'steam_valve'
+        ? '?min_average_badge=60'
+        : '';
+  const badgeFilterAmp = badgeFilterQuery ? `&${badgeFilterQuery.slice(1)}` : '';
+
+  const cacheKey = `deadlock:hero:${normalizedProvider}:${numericId}`;
   const cached = getCached<LiveHeroDetail>(cacheKey);
   if (cached) {
     return cached;
   }
 
   return withInFlight(cacheKey, async () => {
-    const catalog = await getDeadlockCatalog();
+    const catalog = await getDeadlockCatalog(false, normalizedProvider);
     const heroById = getCached<Map<number, DeadlockApiHeroRaw>>('deadlock:rawHeroes');
     const upgradeItemById = getCached<Map<number, CatalogItem>>('deadlock:upgradeItems');
     const countersMap =
       getCached<Map<number, Array<{ enemyId: number; enemyWr: number; matches: number }>>>(
-        'deadlock:rawCounters'
+        `deadlock:rawCounters:${normalizedProvider}`
       );
     const synergiesMap =
       getCached<Map<number, Array<{ allyId: number; wr: number; matches: number }>>>(
-        'deadlock:rawSynergies'
+        `deadlock:rawSynergies:${normalizedProvider}`
       );
 
-    const heroStatsMap = getCached<Map<number, DeadlockHeroStatRaw>>('deadlock:heroStatsRaw');
+    const heroStatsMap = getCached<Map<number, DeadlockHeroStatRaw>>(
+      `deadlock:heroStatsRaw:${normalizedProvider}`
+    );
     const weaponItemsMap = getCached<Map<string, DeadlockApiItemRaw>>('deadlock:weaponItems');
 
     const [heroDetailRes, abilitiesRes, buildsRes, buildStatsRes, abilityOrderRes] = await Promise.allSettled([
@@ -3409,11 +3447,11 @@ export async function getDeadlockHeroDetail(rawIdInput: string | number): Promis
         8000
       ),
       safeFetchJson(
-        `https://api.deadlock-api.com/v1/analytics/hero-build-stats/${numericId}`,
+        `https://api.deadlock-api.com/v1/analytics/hero-build-stats/${numericId}${badgeFilterQuery}`,
         8000
       ),
       safeFetchJson(
-        `https://api.deadlock-api.com/v1/analytics/ability-order-stats?hero_id=${numericId}`,
+        `https://api.deadlock-api.com/v1/analytics/ability-order-stats?hero_id=${numericId}${badgeFilterAmp}`,
         7000
       ),
     ]);
@@ -3466,49 +3504,14 @@ export async function getDeadlockHeroDetail(rawIdInput: string | number): Promis
       const cdNum = cdRaw !== undefined ? Number(String(cdRaw).replace(/[^\d.]/g, '')) : NaN;
       const cooldown = Number.isFinite(cdNum) && cdNum > 0 ? `${cdNum}s` : undefined;
 
-      // Extract real cast range or radius in meters from Deadlock API ability properties
-      let rangeMeters: number | undefined;
-      const priorityRangeKeys = [
-        'AbilityCastRange',
-        'CastRange',
-        'MaxRange',
-        'Range',
-        'Radius',
-        'AbilityRadius',
-        'ExplosionRadius',
-        'TetherRadius',
-        'CaptureRadius',
-      ];
-      const parseValidMeters = (raw: unknown): number | undefined => {
-        if (raw === undefined || raw === null) return undefined;
-        const s = String(raw).trim();
-        if (!s || s.includes('%')) return undefined;
-        const n = Number(s.replace(/[^\d.]/g, ''));
-        if (Number.isFinite(n) && n > 0 && n <= 2000) return n;
-        return undefined;
-      };
-      for (const rk of priorityRangeKeys) {
-        const parsed = parseValidMeters(props[rk]?.value);
-        if (parsed !== undefined) {
-          rangeMeters = parsed;
-          break;
-        }
-      }
-      if (!rangeMeters) {
-        for (const [k, prop] of Object.entries(props)) {
-          if (
-            /range|radius|distance/i.test(k) &&
-            !/multiplier|scale|bonus|percent|pct|falloff|minrange|delay|projectile|hitradius|collision/i.test(k) &&
-            prop?.value !== undefined
-          ) {
-            const parsed = parseValidMeters(prop.value);
-            if (parsed !== undefined) {
-              rangeMeters = parsed;
-              break;
-            }
-          }
-        }
-      }
+      // Extract real cast range, dual-range AoE/wall/tether dimensions, cone angles & global flags
+      // using canonical hero class_name / id + live Valve API ability properties
+      const resolvedDlRange = resolveDeadlockAbilityMapRange(
+        props,
+        h.class_name || String(h.id) || h.name,
+        slotKey
+      );
+      const rangeMeters = resolvedDlRange.rangeNumeric;
 
       const DEADLOCK_SCALE_LABEL_PT: Record<string, string> = {
         ETechPower: 'Poder Espiritual',
@@ -3663,9 +3666,15 @@ export async function getDeadlockHeroDetail(rawIdInput: string | number): Promis
         iconUrl: a.image_webp || a.image,
         videoUrl,
         cooldown,
-        range: rangeMeters ? `${rangeMeters}m` : undefined,
+        range: resolvedDlRange.rangeDisplay,
         rangeNumeric: rangeMeters,
-        rangeUnit: rangeMeters ? ('meters' as const) : undefined,
+        rangeUnit: resolvedDlRange.rangeUnit,
+        isGlobalRange: resolvedDlRange.isGlobal,
+        secondaryRadius: resolvedDlRange.secondaryRadius,
+        secondaryLabel: resolvedDlRange.secondaryLabel,
+        widthNumeric: resolvedDlRange.widthNumeric,
+        coneAngleDeg: resolvedDlRange.coneAngleDeg,
+        officialShape: resolvedDlRange.officialShape,
         summary: stripMarkupSafe(a.description?.desc || a.description?.quip || ''),
         stats: abilityStats.slice(0, 10),
         scalingNotes: Array.from(scalingSet).slice(0, 6),
@@ -4117,7 +4126,7 @@ const STEAM64_OFFSET_BIGINT = 76561197960265728n;
 async function fetchSteamCommunityXmlProfile(
   accountId: string
 ): Promise<ResolvedSteamProfile | null> {
-  if (IS_BROWSER || !/^\d{1,12}$/.test(accountId)) return null;
+  if (isBrowserRuntime() || !/^\d{1,12}$/.test(accountId)) return null;
   const steam64 = (STEAM64_OFFSET_BIGINT + BigInt(accountId)).toString();
   const urlStr = `https://steamcommunity.com/profiles/${steam64}/?xml=1`;
   const parsedUrl = new URL(urlStr);
@@ -4224,7 +4233,7 @@ async function resolveDeadlockSteamProfilesBatch(
   );
 
   // 2. Optional public Steam Community XML fallback for IDs missing from Deadlock's Steam cache
-  const allowXml = options?.allowXmlFallback !== false && !IS_BROWSER;
+  const allowXml = options?.allowXmlFallback !== false && !isBrowserRuntime();
   const maxXml = options?.maxXmlFallbacks ?? 16;
   if (allowXml) {
     const stillMissing = missing.filter((id) => !result.has(id)).slice(0, maxXml);
@@ -5238,7 +5247,7 @@ async function fetchOpggSummonerProfile(
   tagLine: string,
   forceRefresh = false
 ): Promise<ParsedOpggSummonerData | null> {
-  if (IS_BROWSER) return null;
+  if (isBrowserRuntime()) return null;
 
   const cacheKey = `opgg-summoner:${region}:${gameName.toLowerCase()}#${tagLine.toLowerCase()}`;
   const cached = forceRefresh
@@ -5297,7 +5306,7 @@ async function findOpggSummonerAcrossRegions(
   strictRegion = false,
   forceRefresh = false
 ): Promise<ParsedOpggSummonerData[]> {
-  if (IS_BROWSER) return [];
+  if (isBrowserRuntime()) return [];
 
   // 1. If the user explicitly picked a server or pasted an OP.GG URL, query that region directly
   if (strictRegion && regionHint) {
@@ -5592,7 +5601,7 @@ export async function searchLolPlayers(
       if (v3Found.length > 0) {
         return v3Found.map(v3SummonerToSearchHit);
       }
-      if (!IS_BROWSER) {
+      if (!isBrowserRuntime()) {
         const htmlFound = await findOpggSummonerAcrossRegions(
           parsed.gameName,
           parsed.tagLine,
@@ -5759,7 +5768,7 @@ export async function getLolPlayerProfile(
 
   // Secondary fallback on Node if v3 lookup missed
   let htmlFallback: ParsedOpggSummonerData | null = null;
-  if (!v3Hit && !IS_BROWSER) {
+  if (!v3Hit && !isBrowserRuntime()) {
     const htmlList = await findOpggSummonerAcrossRegions(
       parsed.gameName,
       effectiveTag,
@@ -6129,7 +6138,7 @@ export async function getLolPlayerMatchesPage(
 ): Promise<LolMatchesPageResult> {
   const decoded = decodeURIComponent(String(rawRiotId || '')).trim().slice(0, 180);
   const parsed = parseLolPlayerQuery(decoded, opts?.region);
-  const effectiveProvider = opts?.provider || 'riot_ddragon';
+  const effectiveProvider = normalizeProviderId(opts?.provider, 'lol');
   const gamesQueueType: 'total' | 'soloranked' =
     effectiveProvider === 'meta_index' ? 'soloranked' : 'total';
   const targetCount = Math.max(5, Math.min(30, Number(opts?.limit) || 15));

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Globe2, Menu, PanelLeftOpen } from 'lucide-react';
+import { Activity, Globe2, Menu, PanelLeftOpen } from 'lucide-react';
 import { AtlasHub } from './components/AtlasHub';
 import { AtlasLogo } from './components/AtlasLogo';
 import { LanguageFlag } from './components/LanguageFlag';
@@ -16,11 +16,16 @@ const loadTranslationModal = () =>
   import('./components/TranslationPanelModal').then((m) => ({
     default: m.TranslationPanelModal,
   }));
+const loadApiDiagnosticsModal = () =>
+  import('./components/ApiDiagnosticsModal').then((m) => ({
+    default: m.ApiDiagnosticsModal,
+  }));
 
 const CentralDashboard = lazy(loadCentralDashboard);
 const GameHub = lazy(loadGameHub);
 const AccountModal = lazy(loadAccountModal);
 const TranslationPanelModal = lazy(loadTranslationModal);
+const ApiDiagnosticsModal = lazy(loadApiDiagnosticsModal);
 
 function RouteLoadingFallback() {
   return (
@@ -96,6 +101,8 @@ export default function App() {
   const [accountModalMounted, setAccountModalMounted] = useState(false);
   const [translationModalOpen, setTranslationModalOpen] = useState(false);
   const [translationModalMounted, setTranslationModalMounted] = useState(false);
+  const [diagnosticsModalOpen, setDiagnosticsModalOpen] = useState(false);
+  const [diagnosticsModalMounted, setDiagnosticsModalMounted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
   const [desktopSidebarWidth, setDesktopSidebarWidth] = useState(256);
@@ -111,6 +118,11 @@ export default function App() {
     setTranslationModalOpen(true);
   }, []);
   const handleCloseTranslationModal = useCallback(() => setTranslationModalOpen(false), []);
+  const handleOpenDiagnosticsModal = useCallback(() => {
+    setDiagnosticsModalMounted(true);
+    setDiagnosticsModalOpen(true);
+  }, []);
+  const handleCloseDiagnosticsModal = useCallback(() => setDiagnosticsModalOpen(false), []);
   const handleCloseMobileMenu = useCallback(() => setMobileMenuOpen(false), []);
   const handleToggleDesktopCollapse = useCallback(
     () => setDesktopSidebarCollapsed((prev) => !prev),
@@ -941,6 +953,18 @@ export default function App() {
 
             <button
               type="button"
+              data-testid="open-api-diagnostics-btn"
+              onMouseEnter={() => void loadApiDiagnosticsModal()}
+              onClick={handleOpenDiagnosticsModal}
+              title={t('diagnostics.title')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-[var(--theme-border)] surface-card text-xs font-medium text-slate-700 hover:text-slate-900 dark:text-slate-200 dark:hover:text-white hover:border-[var(--game-accent)] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Activity className="h-3.5 w-3.5 text-[var(--game-accent)]" />
+              <span className="hidden lg:inline">{t('nav.apiStatus')}</span>
+            </button>
+
+            <button
+              type="button"
               onMouseEnter={() => void loadAccountModal()}
               onClick={handleOpenAccountModal}
               className="px-4 py-2 rounded-lg text-xs font-semibold transition-all duration-150 hover:opacity-95 active:scale-[0.98] whitespace-nowrap shrink-0"
@@ -1052,6 +1076,13 @@ export default function App() {
           <div className="flex items-center gap-4">
             <button
               type="button"
+              onClick={handleOpenDiagnosticsModal}
+              className="hover:text-slate-900 dark:hover:text-slate-200 transition-colors"
+            >
+              {t('nav.apiStatus')}
+            </button>
+            <button
+              type="button"
               onClick={handleOpenTranslationModal}
               className="hover:text-slate-900 dark:hover:text-slate-200 transition-colors"
             >
@@ -1067,6 +1098,15 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      {diagnosticsModalMounted && (
+        <Suspense fallback={null}>
+          <ApiDiagnosticsModal
+            open={diagnosticsModalOpen}
+            onClose={handleCloseDiagnosticsModal}
+          />
+        </Suspense>
+      )}
 
       {translationModalMounted && (
         <Suspense fallback={null}>

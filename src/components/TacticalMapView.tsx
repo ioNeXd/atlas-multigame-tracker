@@ -29,6 +29,7 @@ import {
 import {
   computeAdaptiveSharpnessKernel,
   computeSquareStageSize,
+  computeTrueLineHalfWidthPct,
   computeTrueMapRadiusPct,
   getAbilityShapeMeta,
   paginateItems,
@@ -104,6 +105,16 @@ interface ActiveRangeRing {
   shape: AbilityShape;
   officialShape: AbilityShape;
   angleDeg: number;
+  /** Fraction of cast range (0.15..1) for target-aoe / wall / tether placement */
+  targetDistRatio?: number;
+  /** Absolute map coordinates (0..100) for freely placeable global-target abilities */
+  targetX?: number;
+  targetY?: number;
+  secondaryRadius?: number;
+  secondaryLabel?: string;
+  widthNumeric?: number;
+  coneAngleDeg?: number;
+  isGlobal?: boolean;
   color?: string;
 }
 
@@ -130,7 +141,17 @@ const INK_COLORS = [
   { hex: '#F8FAFC', label: 'White' },
 ];
 
-const ABILITY_SHAPES: AbilityShape[] = ['area', 'line', 'dash', 'cone'];
+const STANDARD_ABILITY_SHAPES: AbilityShape[] = [
+  'area',
+  'target-aoe',
+  'line',
+  'dash',
+  'cone',
+  'ring',
+  'wall',
+  'tether',
+];
+const GLOBAL_ABILITY_SHAPES: AbilityShape[] = ['global-line', 'global-target'];
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -252,38 +273,95 @@ function buildStarterTokens(gameId: string, heroes: TierEntry[]): PlacedHeroToke
   ];
 }
 
+interface ExtractedAbilityRangeInfo {
+  value: number;
+  unit: 'units' | 'meters';
+  displayText: string;
+  badgeText: string;
+  isGlobal?: boolean;
+  secondaryRadius?: number;
+  secondaryLabel?: string;
+  widthNumeric?: number;
+  coneAngleDeg?: number;
+  officialShape?: AbilityShape;
+}
+
 function getAbilityRangeInfo(
   gameId: string,
   ability: LiveAbilityInfo
-): { value: number; unit: 'units' | 'meters'; displayText: string } | null {
+): ExtractedAbilityRangeInfo | null {
+  const unit = ability.rangeUnit ?? (gameId === 'lol' ? 'units' : 'meters');
+  if (ability.isGlobalRange) {
+    const compactSec =
+      ability.secondaryRadius && ability.secondaryRadius > 0
+        ? unit === 'units'
+          ? ` + ${Math.round(ability.secondaryRadius)}u`
+          : ` + ${Number(ability.secondaryRadius.toFixed(1))}m`
+        : '';
+    return {
+      value: ability.rangeNumeric ?? (unit === 'units' ? 14870 : 546.2),
+      unit,
+      displayText: `Global${compactSec}`,
+      badgeText: `Global${compactSec}`,
+      isGlobal: true,
+      secondaryRadius: ability.secondaryRadius,
+      secondaryLabel: ability.secondaryLabel,
+      widthNumeric: ability.widthNumeric,
+      coneAngleDeg: ability.coneAngleDeg,
+      officialShape: ability.officialShape,
+    };
+  }
   if (ability.rangeNumeric && ability.rangeNumeric > 0) {
-    const unit = ability.rangeUnit ?? (gameId === 'lol' ? 'units' : 'meters');
-    if (unit === 'units' && ability.rangeNumeric > 7500) return null;
-    if (unit === 'meters' && ability.rangeNumeric > 250) return null;
+    if (unit === 'units' && ability.rangeNumeric > 15000) return null;
+    if (unit === 'meters' && ability.rangeNumeric > 600) return null;
+    const baseText =
+      unit === 'units'
+        ? `${Math.round(ability.rangeNumeric)} un.`
+        : `${Number(ability.rangeNumeric.toFixed(1))}m`;
+    const compactSec =
+      ability.secondaryRadius && ability.secondaryRadius > 0
+        ? unit === 'units'
+          ? ` + ${Math.round(ability.secondaryRadius)}u`
+          : ` + ${Number(ability.secondaryRadius.toFixed(1))}m`
+        : '';
     return {
       value: ability.rangeNumeric,
       unit,
-      displayText:
-        unit === 'units'
-          ? `${Math.round(ability.rangeNumeric)} un.`
-          : `${Number(ability.rangeNumeric.toFixed(1))}m`,
+      displayText: `${baseText}${compactSec}`,
+      badgeText: `${baseText}${compactSec}`,
+      secondaryRadius: ability.secondaryRadius,
+      secondaryLabel: ability.secondaryLabel,
+      widthNumeric: ability.widthNumeric,
+      coneAngleDeg: ability.coneAngleDeg,
+      officialShape: ability.officialShape,
     };
   }
   if (ability.range) {
-    const num = Number.parseFloat(ability.range.replace(/[^\d.]/g, ''));
+    const parts = ability.range
+      .split('/')
+      .map((p) => Number.parseFloat(p.replace(/[^\d.]/g, '')))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const num = parts.length > 0 ? Math.max(...parts) : NaN;
     if (Number.isFinite(num) && num > 0) {
-      const unit: 'units' | 'meters' =
+      const inferredUnit: 'units' | 'meters' =
         ability.range.includes('m') && gameId !== 'lol'
           ? 'meters'
           : gameId === 'lol'
             ? 'units'
             : 'meters';
-      if ((unit === 'units' && num <= 7500) || (unit === 'meters' && num <= 250)) {
+      if ((inferredUnit === 'units' && num > 50 && num <= 15000) || (inferredUnit === 'meters' && num <= 150)) {
+        const baseText =
+          inferredUnit === 'units' ? `${Math.round(num)} un.` : `${Number(num.toFixed(1))}m`;
         return {
           value: num,
-          unit,
-          displayText:
-            unit === 'units' ? `${Math.round(num)} un.` : `${Number(num.toFixed(1))}m`,
+          unit: inferredUnit,
+          displayText: baseText,
+          badgeText: baseText,
+          secondaryRadius: ability.secondaryRadius,
+          secondaryLabel: ability.secondaryLabel,
+          widthNumeric: ability.widthNumeric,
+          coneAngleDeg: ability.coneAngleDeg,
+          officialShape: ability.officialShape,
         };
       }
     }
@@ -291,14 +369,54 @@ function getAbilityRangeInfo(
   return null;
 }
 
-function buildConePath(cx: number, cy: number, radius: number, angleDeg: number, halfSpreadDeg = 28): string {
-  const rad1 = ((angleDeg - halfSpreadDeg) * Math.PI) / 180;
-  const rad2 = ((angleDeg + halfSpreadDeg) * Math.PI) / 180;
+function buildConePath(cx: number, cy: number, radius: number, angleDeg: number, totalSpreadDeg = 56): string {
+  const clampedSpread = clamp(totalSpreadDeg, 12, 350);
+  const halfSpread = clampedSpread / 2;
+  const rad1 = ((angleDeg - halfSpread) * Math.PI) / 180;
+  const rad2 = ((angleDeg + halfSpread) * Math.PI) / 180;
   const x1 = cx + radius * Math.cos(rad1);
   const y1 = cy + radius * Math.sin(rad1);
   const x2 = cx + radius * Math.cos(rad2);
   const y2 = cy + radius * Math.sin(rad2);
-  return `M ${cx} ${cy} L ${x1} ${y1} A ${radius} ${radius} 0 0 1 ${x2} ${y2} Z`;
+  const largeArcFlag = clampedSpread > 180 ? 1 : 0;
+  return `M ${cx} ${cy} L ${x1} ${y1} A ${radius} ${radius} 0 ${largeArcFlag} 1 ${x2} ${y2} Z`;
+}
+
+function buildDonutRingPath(cx: number, cy: number, outerR: number, innerR: number): string {
+  const safeInner = Math.max(0.25, Math.min(outerR - 0.15, innerR));
+  return [
+    `M ${cx - outerR} ${cy}`,
+    `a ${outerR} ${outerR} 0 1 0 ${outerR * 2} 0`,
+    `a ${outerR} ${outerR} 0 1 0 ${-outerR * 2} 0`,
+    `M ${cx - safeInner} ${cy}`,
+    `a ${safeInner} ${safeInner} 0 1 0 ${safeInner * 2} 0`,
+    `a ${safeInner} ${safeInner} 0 1 0 ${-safeInner * 2} 0`,
+    'Z',
+  ].join(' ');
+}
+
+function buildPerpendicularWallPoints(
+  cx: number,
+  cy: number,
+  halfLength: number,
+  halfThickness: number,
+  angleDeg: number
+): string {
+  const rad = (angleDeg * Math.PI) / 180;
+  // Wall runs perpendicular to the cast angle
+  const dirX = Math.cos(rad);
+  const dirY = Math.sin(rad);
+  const perpX = -dirY;
+  const perpY = dirX;
+  const p1x = cx + perpX * halfLength + dirX * halfThickness;
+  const p1y = cy + perpY * halfLength + dirY * halfThickness;
+  const p2x = cx - perpX * halfLength + dirX * halfThickness;
+  const p2y = cy - perpY * halfLength + dirY * halfThickness;
+  const p3x = cx - perpX * halfLength - dirX * halfThickness;
+  const p3y = cy - perpY * halfLength - dirY * halfThickness;
+  const p4x = cx + perpX * halfLength - dirX * halfThickness;
+  const p4y = cy + perpY * halfLength - dirY * halfThickness;
+  return `${p1x},${p1y} ${p2x},${p2y} ${p3x},${p3y} ${p4x},${p4y}`;
 }
 
 function buildDirectionalRectPoints(
@@ -738,6 +856,11 @@ export function TacticalMapView({
       unit: 'units' | 'meters';
       displayText: string;
       officialShape: AbilityShape;
+      secondaryRadius?: number;
+      secondaryLabel?: string;
+      widthNumeric?: number;
+      coneAngleDeg?: number;
+      isGlobal?: boolean;
       color?: string;
     }
   ) => {
@@ -752,6 +875,8 @@ export function TacticalMapView({
           };
         }
         const defaultAngle = tk.team === 'ally' ? -45 : 135;
+        const defaultTargetX = tk.team === 'ally' ? clamp(tk.x + 22, 10, 90) : clamp(tk.x - 22, 10, 90);
+        const defaultTargetY = tk.team === 'ally' ? clamp(tk.y - 22, 10, 90) : clamp(tk.y + 22, 10, 90);
         return {
           ...tk,
           activeRanges: [
@@ -760,6 +885,9 @@ export function TacticalMapView({
               ...ringSpec,
               shape: ringSpec.officialShape,
               angleDeg: defaultAngle,
+              targetDistRatio: 0.85,
+              targetX: defaultTargetX,
+              targetY: defaultTargetY,
             },
           ],
         };
@@ -858,12 +986,24 @@ export function TacticalMapView({
         setTokens((prev) =>
           prev.map((tk) => {
             if (tk.instanceId !== draggingId.tokenId) return tk;
-            const angleDeg = (Math.atan2(pt.y - tk.y, pt.x - tk.x) * 180) / Math.PI;
+            const dx = pt.x - tk.x;
+            const dy = pt.y - tk.y;
+            const angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+            const dist = Math.hypot(dx, dy);
             return {
               ...tk,
-              activeRanges: tk.activeRanges.map((r) =>
-                r.id === draggingId.ringId ? { ...r, angleDeg } : r
-              ),
+              activeRanges: tk.activeRanges.map((r) => {
+                if (r.id !== draggingId.ringId) return r;
+                if (r.shape === 'global-target') {
+                  return { ...r, angleDeg, targetX: pt.x, targetY: pt.y };
+                }
+                if (r.shape === 'target-aoe' || r.shape === 'wall' || r.shape === 'tether') {
+                  const maxR = Math.max(0.5, computeTrueMapRadiusPct(r.value, r.unit, 1));
+                  const ratio = clamp(dist / maxR, 0.15, 1);
+                  return { ...r, angleDeg, targetDistRatio: ratio };
+                }
+                return { ...r, angleDeg };
+              }),
             };
           })
         );
@@ -1452,24 +1592,63 @@ export function TacticalMapView({
               </g>
             )}
 
-            {/* 5. Active Hero Ability Range Projections (True Scale + Shape-Aware) */}
+            {/* 5. Active Hero Ability Range Projections (True Scale + All 10 Precision Shapes) */}
             <g id="tactical-ability-ranges">
               {tokens.map((tk) =>
                 tk.activeRanges.map((ring) => {
-                  const baseRadius = computeTrueMapRadiusPct(
-                    ring.value,
-                    ring.unit,
-                    1
-                  );
-                  const radius = Math.max(1.8, baseRadius);
+                  const radius = computeTrueMapRadiusPct(ring.value, ring.unit, 1);
+                  const secRadius = ring.secondaryRadius
+                    ? computeTrueMapRadiusPct(ring.secondaryRadius, ring.unit, 1)
+                    : undefined;
                   const strokeColor = ring.color || (tk.team === 'ally' ? '#38BDF8' : '#FB7185');
                   const rad = (ring.angleDeg * Math.PI) / 180;
-                  const aimX = tk.x + Math.cos(rad) * radius;
-                  const aimY = tk.y + Math.sin(rad) * radius;
-                  const isDirectional = ring.shape !== 'area';
+                  const distRatio = ring.targetDistRatio ?? 0.85;
+
+                  // Compute interactive aim / target anchor per shape
+                  const isGlobalLine = ring.shape === 'global-line';
+                  const isGlobalTarget = ring.shape === 'global-target';
+                  const isDualTarget =
+                    ring.shape === 'target-aoe' || ring.shape === 'wall' || ring.shape === 'tether';
+                  const isMapWideGlobal = isGlobalTarget && !secRadius;
+
+                  const aimDist = isGlobalLine
+                    ? 24
+                    : isDualTarget
+                      ? radius * distRatio
+                      : radius;
+                  const aimX = isGlobalTarget
+                    ? (ring.targetX ?? clamp(tk.x + 20, 8, 92))
+                    : tk.x + Math.cos(rad) * aimDist;
+                  const aimY = isGlobalTarget
+                    ? (ring.targetY ?? clamp(tk.y - 20, 8, 92))
+                    : tk.y + Math.sin(rad) * aimDist;
+
+                  const hasAimHandle =
+                    ring.shape !== 'area' && ring.shape !== 'ring' && !isMapWideGlobal;
+
+                  const lineHalfWidth = computeTrueLineHalfWidthPct(
+                    ring.widthNumeric,
+                    ring.unit,
+                    isGlobalLine
+                  );
+
+                  // Keep label cleanly positioned within 0..100 viewport bounds
+                  const labelX = isMapWideGlobal
+                    ? 50
+                    : hasAimHandle
+                      ? clamp(aimX, 12, 88)
+                      : clamp(tk.x, 12, 88);
+                  const labelY = isMapWideGlobal
+                    ? 6.2
+                    : ring.shape === 'target-aoe' || (isGlobalTarget && secRadius)
+                      ? clamp(aimY - (secRadius ?? 2) - 1.3 * iconScale, 4.5, 96)
+                      : hasAimHandle
+                        ? clamp(aimY - 1.7 * iconScale, 4.5, 96)
+                        : clamp(tk.y - radius - 1.1 * iconScale, 4.5, 96);
 
                   return (
-                    <g key={`${tk.instanceId}-${ring.id}`}>
+                    <g key={`${tk.instanceId}-${ring.id}`} data-ability-shape={ring.shape}>
+                      {/* 1. Radial Area centered on Hero */}
                       {ring.shape === 'area' && (
                         <circle
                           cx={tk.x}
@@ -1484,6 +1663,81 @@ export function TacticalMapView({
                         />
                       )}
 
+                      {/* 2. Concentric Hollow Ring / Edge (Darius Q, Lillia Q, Seven Ult, Thresh R) */}
+                      {ring.shape === 'ring' && (
+                        <g pointerEvents="none">
+                          <path
+                            d={buildDonutRingPath(
+                              tk.x,
+                              tk.y,
+                              radius,
+                              secRadius && secRadius < radius ? secRadius : radius * 0.52
+                            )}
+                            fill={strokeColor}
+                            fillOpacity="0.22"
+                            fillRule="evenodd"
+                          />
+                          <circle
+                            cx={tk.x}
+                            cy={tk.y}
+                            r={radius}
+                            fill="none"
+                            stroke={strokeColor}
+                            strokeWidth={0.48 * iconScale}
+                          />
+                          <circle
+                            cx={tk.x}
+                            cy={tk.y}
+                            r={secRadius && secRadius < radius ? secRadius : radius * 0.52}
+                            fill="none"
+                            stroke={strokeColor}
+                            strokeOpacity="0.72"
+                            strokeWidth={0.34 * iconScale}
+                            strokeDasharray={`${0.9 * iconScale} ${0.7 * iconScale}`}
+                          />
+                        </g>
+                      )}
+
+                      {/* 3. Thrown / Targeted AoE (Cast Range + Aimable Impact Zone: Vindicta Stake, Lux E, Ziggs R, Kelvin Grenade) */}
+                      {ring.shape === 'target-aoe' && (
+                        <g pointerEvents="none">
+                          {/* Outer Cast Range Boundary */}
+                          <circle
+                            cx={tk.x}
+                            cy={tk.y}
+                            r={radius}
+                            fill={strokeColor}
+                            fillOpacity="0.04"
+                            stroke={strokeColor}
+                            strokeOpacity="0.48"
+                            strokeWidth={0.34 * iconScale}
+                            strokeDasharray={`${1.3 * iconScale} ${0.9 * iconScale}`}
+                          />
+                          {/* Throw Trajectory Line */}
+                          <line
+                            x1={tk.x}
+                            y1={tk.y}
+                            x2={aimX}
+                            y2={aimY}
+                            stroke={strokeColor}
+                            strokeOpacity="0.65"
+                            strokeWidth={0.32 * iconScale}
+                            strokeDasharray={`${0.9 * iconScale} ${0.65 * iconScale}`}
+                          />
+                          {/* Affected AoE Circle at Landing Point */}
+                          <circle
+                            cx={aimX}
+                            cy={aimY}
+                            r={secRadius ?? Math.max(1.1, Math.min(3.2, radius * 0.28))}
+                            fill={strokeColor}
+                            fillOpacity="0.25"
+                            stroke={strokeColor}
+                            strokeWidth={0.48 * iconScale}
+                          />
+                        </g>
+                      )}
+
+                      {/* 4. Directional Line / Projectile / Beam (True Proportional Width + Optional Tip Splash) */}
                       {ring.shape === 'line' && (
                         <g pointerEvents="none">
                           <polygon
@@ -1491,13 +1745,13 @@ export function TacticalMapView({
                               tk.x,
                               tk.y,
                               radius,
-                              Math.max(1.0, Math.min(2.2, radius * 0.16)),
+                              lineHalfWidth,
                               ring.angleDeg
                             )}
                             fill={strokeColor}
-                            fillOpacity="0.2"
+                            fillOpacity="0.22"
                             stroke={strokeColor}
-                            strokeWidth={0.42 * iconScale}
+                            strokeWidth={0.38 * iconScale}
                           />
                           <line
                             x1={tk.x}
@@ -1505,12 +1759,120 @@ export function TacticalMapView({
                             x2={aimX}
                             y2={aimY}
                             stroke={strokeColor}
-                            strokeWidth={0.35 * iconScale}
+                            strokeWidth={0.32 * iconScale}
                             strokeDasharray={`${1.1 * iconScale} ${0.7 * iconScale}`}
                           />
+                          {secRadius && (
+                            <circle
+                              cx={aimX}
+                              cy={aimY}
+                              r={secRadius}
+                              fill={strokeColor}
+                              fillOpacity="0.16"
+                              stroke={strokeColor}
+                              strokeWidth={0.36 * iconScale}
+                              strokeDasharray={`${0.85 * iconScale} ${0.65 * iconScale}`}
+                            />
+                          )}
                         </g>
                       )}
 
+                      {/* 5. Global Line / Sniper Sightline (Edge-to-Edge 142% True Width + Crosshair) */}
+                      {ring.shape === 'global-line' && (
+                        <g pointerEvents="none">
+                          <polygon
+                            points={buildDirectionalRectPoints(
+                              tk.x,
+                              tk.y,
+                              142,
+                              lineHalfWidth,
+                              ring.angleDeg
+                            )}
+                            fill={strokeColor}
+                            fillOpacity="0.2"
+                            stroke={strokeColor}
+                            strokeOpacity="0.75"
+                            strokeWidth={0.3 * iconScale}
+                          />
+                          <line
+                            x1={tk.x}
+                            y1={tk.y}
+                            x2={tk.x + Math.cos(rad) * 142}
+                            y2={tk.y + Math.sin(rad) * 142}
+                            stroke="#FFFFFF"
+                            strokeOpacity="0.85"
+                            strokeWidth={0.22 * iconScale}
+                            strokeDasharray={`${1.6 * iconScale} ${1.0 * iconScale}`}
+                          />
+                          {secRadius && (
+                            <circle
+                              cx={aimX}
+                              cy={aimY}
+                              r={secRadius}
+                              fill={strokeColor}
+                              fillOpacity="0.14"
+                              stroke={strokeColor}
+                              strokeWidth={0.36 * iconScale}
+                              strokeDasharray={`${0.9 * iconScale} ${0.7 * iconScale}`}
+                            />
+                          )}
+                        </g>
+                      )}
+
+                      {/* 6. Global Targeted AoE or Map-Wide Pulse (Mirage Traveler, Grey Talon Owl, Gangplank R, Karthus R) */}
+                      {ring.shape === 'global-target' && (
+                        <g pointerEvents="none">
+                          {/* Subtle Full-Map Global Perimeter */}
+                          <rect
+                            x={1.2}
+                            y={1.2}
+                            width={97.6}
+                            height={97.6}
+                            rx={1.5}
+                            fill={strokeColor}
+                            fillOpacity={isMapWideGlobal ? '0.07' : '0.025'}
+                            stroke={strokeColor}
+                            strokeOpacity={isMapWideGlobal ? '0.78' : '0.4'}
+                            strokeWidth={(isMapWideGlobal ? 0.55 : 0.35) * iconScale}
+                            strokeDasharray={`${2.2 * iconScale} ${1.2 * iconScale}`}
+                          />
+                          {isMapWideGlobal ? (
+                            <circle
+                              cx={tk.x}
+                              cy={tk.y}
+                              r={5.5 * iconScale}
+                              fill="none"
+                              stroke={strokeColor}
+                              strokeWidth={0.45 * iconScale}
+                              strokeDasharray={`${1.1 * iconScale} ${0.8 * iconScale}`}
+                            />
+                          ) : (
+                            <>
+                              <line
+                                x1={tk.x}
+                                y1={tk.y}
+                                x2={aimX}
+                                y2={aimY}
+                                stroke={strokeColor}
+                                strokeOpacity="0.7"
+                                strokeWidth={0.36 * iconScale}
+                                strokeDasharray={`${1.4 * iconScale} ${0.9 * iconScale}`}
+                              />
+                              <circle
+                                cx={aimX}
+                                cy={aimY}
+                                r={secRadius ?? 2.2}
+                                fill={strokeColor}
+                                fillOpacity="0.26"
+                                stroke={strokeColor}
+                                strokeWidth={0.5 * iconScale}
+                              />
+                            </>
+                          )}
+                        </g>
+                      )}
+
+                      {/* 7. Dash / Leap / Teleport (Max Range + Trajectory + Landing Impact AoE) */}
                       {ring.shape === 'dash' && (
                         <g pointerEvents="none">
                           <circle
@@ -1519,7 +1881,7 @@ export function TacticalMapView({
                             r={radius}
                             fill="none"
                             stroke={strokeColor}
-                            strokeOpacity="0.32"
+                            strokeOpacity="0.34"
                             strokeWidth={0.28 * iconScale}
                             strokeDasharray={`${0.8 * iconScale} ${0.8 * iconScale}`}
                           />
@@ -1535,32 +1897,124 @@ export function TacticalMapView({
                           <circle
                             cx={aimX}
                             cy={aimY}
-                            r={1.35 * iconScale}
+                            r={secRadius ?? 1.35 * iconScale}
                             fill={strokeColor}
-                            fillOpacity="0.35"
+                            fillOpacity={secRadius ? '0.24' : '0.35'}
                             stroke={strokeColor}
-                            strokeWidth={0.4 * iconScale}
+                            strokeWidth={0.42 * iconScale}
                           />
                         </g>
                       )}
 
+                      {/* 8. Cone / Fan (True Ability Spread Angle) */}
                       {ring.shape === 'cone' && (
                         <path
-                          d={buildConePath(tk.x, tk.y, radius, ring.angleDeg, 28)}
+                          d={buildConePath(
+                            tk.x,
+                            tk.y,
+                            radius,
+                            ring.angleDeg,
+                            ring.coneAngleDeg ?? 56
+                          )}
                           fill={strokeColor}
-                          fillOpacity="0.2"
+                          fillOpacity="0.22"
                           stroke={strokeColor}
                           strokeWidth={0.42 * iconScale}
                           pointerEvents="none"
                         />
                       )}
 
+                      {/* 9. Wall / Barrier (Cast Range + Perpendicular Wall of True Width: Paradox Time Wall, Anivia W, Yasuo W) */}
+                      {ring.shape === 'wall' && (
+                        <g pointerEvents="none">
+                          <circle
+                            cx={tk.x}
+                            cy={tk.y}
+                            r={radius}
+                            fill="none"
+                            stroke={strokeColor}
+                            strokeOpacity="0.36"
+                            strokeWidth={0.3 * iconScale}
+                            strokeDasharray={`${1.1 * iconScale} ${0.85 * iconScale}`}
+                          />
+                          <line
+                            x1={tk.x}
+                            y1={tk.y}
+                            x2={aimX}
+                            y2={aimY}
+                            stroke={strokeColor}
+                            strokeOpacity="0.55"
+                            strokeWidth={0.28 * iconScale}
+                            strokeDasharray={`${0.8 * iconScale} ${0.65 * iconScale}`}
+                          />
+                          <polygon
+                            points={buildPerpendicularWallPoints(
+                              aimX,
+                              aimY,
+                              (secRadius ?? Math.max(1.8, radius * 0.55)) / 2,
+                              0.48 * iconScale,
+                              ring.angleDeg
+                            )}
+                            fill={strokeColor}
+                            fillOpacity="0.55"
+                            stroke="#FFFFFF"
+                            strokeWidth={0.28 * iconScale}
+                          />
+                        </g>
+                      )}
+
+                      {/* 10. Tether / Chain (Cast Circle + Outer Break Radius + Linked Chain: Geist Drain, Warden Binding Word, Karma W) */}
+                      {ring.shape === 'tether' && (
+                        <g pointerEvents="none">
+                          <circle
+                            cx={tk.x}
+                            cy={tk.y}
+                            r={radius}
+                            fill={strokeColor}
+                            fillOpacity="0.09"
+                            stroke={strokeColor}
+                            strokeOpacity="0.65"
+                            strokeWidth={0.38 * iconScale}
+                          />
+                          {secRadius && secRadius > radius + 0.25 && (
+                            <circle
+                              cx={tk.x}
+                              cy={tk.y}
+                              r={secRadius}
+                              fill="none"
+                              stroke={strokeColor}
+                              strokeOpacity="0.55"
+                              strokeWidth={0.36 * iconScale}
+                              strokeDasharray={`${1.4 * iconScale} ${0.9 * iconScale}`}
+                            />
+                          )}
+                          <line
+                            x1={tk.x}
+                            y1={tk.y}
+                            x2={aimX}
+                            y2={aimY}
+                            stroke={strokeColor}
+                            strokeWidth={0.55 * iconScale}
+                            strokeDasharray={`${0.9 * iconScale} ${0.55 * iconScale}`}
+                          />
+                          <circle
+                            cx={aimX}
+                            cy={aimY}
+                            r={1.15 * iconScale}
+                            fill={strokeColor}
+                            fillOpacity="0.35"
+                            stroke={strokeColor}
+                            strokeWidth={0.35 * iconScale}
+                          />
+                        </g>
+                      )}
+
                       {/* Crisp Range Label */}
                       <text
-                        x={isDirectional ? aimX : tk.x}
-                        y={isDirectional ? aimY - 1.5 * iconScale : tk.y - radius - 1.1 * iconScale}
+                        x={labelX}
+                        y={labelY}
                         textAnchor="middle"
-                        fontSize={1.7 * iconScale}
+                        fontSize={1.5 * iconScale}
                         fontWeight="700"
                         fontFamily="monospace"
                         fill="#FFFFFF"
@@ -1569,25 +2023,64 @@ export function TacticalMapView({
                         paintOrder="stroke"
                         pointerEvents="none"
                       >
-                        {ring.label} · {ring.displayText}
+                        {ring.label.length > 18 ? `${ring.label.slice(0, 17).trimEnd()}…` : ring.label} · {ring.displayText}
                       </text>
 
-                      {/* Draggable Aim Handle for Directional Abilities */}
-                      {isDirectional && tool === 'select' && (
-                        <circle
-                          cx={aimX}
-                          cy={aimY}
-                          r={1.45 * iconScale}
-                          fill="#FFFFFF"
-                          stroke={strokeColor}
-                          strokeWidth={0.5 * iconScale}
+                      {/* Draggable Aim / Target Handle */}
+                      {hasAimHandle && tool === 'select' && (
+                        <g
                           className="cursor-grab active:cursor-grabbing"
                           onPointerDown={(ev) => {
                             ev.stopPropagation();
                             setSelectedTokenId(tk.instanceId);
                             setDraggingId({ kind: 'aim', tokenId: tk.instanceId, ringId: ring.id });
                           }}
-                        />
+                        >
+                          {isGlobalLine || isGlobalTarget ? (
+                            <>
+                              <circle
+                                cx={aimX}
+                                cy={aimY}
+                                r={2.1 * iconScale}
+                                fill="transparent"
+                              />
+                              <circle
+                                cx={aimX}
+                                cy={aimY}
+                                r={1.35 * iconScale}
+                                fill="#090D14"
+                                fillOpacity="0.72"
+                                stroke={strokeColor}
+                                strokeWidth={0.42 * iconScale}
+                              />
+                              <line
+                                x1={aimX - 1.9 * iconScale}
+                                y1={aimY}
+                                x2={aimX + 1.9 * iconScale}
+                                y2={aimY}
+                                stroke="#FFFFFF"
+                                strokeWidth={0.28 * iconScale}
+                              />
+                              <line
+                                x1={aimX}
+                                y1={aimY - 1.9 * iconScale}
+                                x2={aimX}
+                                y2={aimY + 1.9 * iconScale}
+                                stroke="#FFFFFF"
+                                strokeWidth={0.28 * iconScale}
+                              />
+                            </>
+                          ) : (
+                            <circle
+                              cx={aimX}
+                              cy={aimY}
+                              r={1.45 * iconScale}
+                              fill="#FFFFFF"
+                              stroke={strokeColor}
+                              strokeWidth={0.5 * iconScale}
+                            />
+                          )}
+                        </g>
                       )}
                     </g>
                   );
@@ -1656,6 +2149,7 @@ export function TacticalMapView({
               return (
                 <div
                   key={tk.instanceId}
+                  data-testid="tactical-token"
                   style={{
                     left: `${sx}%`,
                     top: `${sy}%`,
@@ -1672,7 +2166,7 @@ export function TacticalMapView({
                     setAbilitiesOpen(true);
                     setDraggingId({ kind: 'token', id: tk.instanceId });
                   }}
-                  className={`pointer-events-auto absolute group ${
+                  className={`pointer-events-auto absolute inline-flex items-center justify-center group ${
                     tool === 'select'
                       ? 'cursor-grab active:cursor-grabbing'
                       : tool === 'eraser'
@@ -1681,7 +2175,8 @@ export function TacticalMapView({
                   }`}
                 >
                   <div
-                    className={`relative rounded-full p-0.5 transition-transform ${
+                    data-testid="tactical-token-ring"
+                    className={`relative inline-flex items-center justify-center shrink-0 w-8 h-8 aspect-square rounded-full p-0.5 transition-transform ${
                       isSelected ? 'scale-115 z-20' : 'hover:scale-110 z-10'
                     }`}
                     style={{
@@ -1691,7 +2186,7 @@ export function TacticalMapView({
                         : '0 2px 8px rgba(0,0,0,0.65)',
                     }}
                   >
-                    <div className="rounded-full overflow-hidden">
+                    <div className="h-7 w-7 rounded-full overflow-hidden shrink-0">
                       <HeroPortrait
                         gameId={game.id}
                         assetKey={tk.assetKey}
@@ -1708,7 +2203,7 @@ export function TacticalMapView({
                       </span>
                     )}
                   </div>
-                  <span className="mt-0.5 block text-center text-[9px] font-bold text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] whitespace-nowrap">
+                  <span className="pointer-events-none absolute top-full left-1/2 -translate-x-1/2 mt-0.5 text-center text-[9px] font-bold text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] whitespace-nowrap">
                     {tk.name}
                   </span>
                 </div>
@@ -2110,7 +2605,8 @@ export function TacticalMapView({
                           ab.key,
                           ab.name,
                           ab.summary,
-                          false
+                          false,
+                          rangeInfo?.officialShape ?? ab.officialShape
                         );
                         const officialMeta = getAbilityShapeMeta(officialShape);
                         const ringId = `ab-${ab.key}-${idx}`;
@@ -2122,6 +2618,9 @@ export function TacticalMapView({
                             (ab.stats && ab.stats.length > 0) ||
                             (ab.scalingNotes && ab.scalingNotes.length > 0)
                         );
+                        const shapeChoices = rangeInfo?.isGlobal
+                          ? [...GLOBAL_ABILITY_SHAPES, 'line', 'target-aoe'] as AbilityShape[]
+                          : STANDARD_ABILITY_SHAPES;
 
                         return (
                           <div
@@ -2132,7 +2631,7 @@ export function TacticalMapView({
                                 : 'border-[var(--theme-border)] bg-[var(--theme-surface-alt)]/70 hover:border-[var(--game-accent)]/60'
                             }`}
                           >
-                            {/* Compact Single-Line Header: Icon + Name + Range Unit + Expand Arrow */}
+                            {/* Compact Single-Line Header: Icon + Name + Range Badge + Expand Arrow */}
                             <div className="flex items-center gap-1.5 p-2">
                               <button
                                 type="button"
@@ -2146,6 +2645,11 @@ export function TacticalMapView({
                                     unit: rangeInfo.unit,
                                     displayText: rangeInfo.displayText,
                                     officialShape,
+                                    secondaryRadius: rangeInfo.secondaryRadius,
+                                    secondaryLabel: rangeInfo.secondaryLabel,
+                                    widthNumeric: rangeInfo.widthNumeric,
+                                    coneAngleDeg: rangeInfo.coneAngleDeg,
+                                    isGlobal: rangeInfo.isGlobal,
                                   });
                                 }}
                                 className={`flex-1 min-w-0 flex items-center justify-between gap-2 text-left ${
@@ -2153,7 +2657,7 @@ export function TacticalMapView({
                                 }`}
                                 title={
                                   rangeInfo
-                                    ? `${ab.key} ${ab.name} · ${rangeInfo.displayText}`
+                                    ? `${ab.key} ${ab.name} · ${rangeInfo.displayText} (${officialMeta.label})`
                                     : `${ab.key} ${ab.name}`
                                 }
                               >
@@ -2169,17 +2673,32 @@ export function TacticalMapView({
                                       {ab.key}
                                     </span>
                                   )}
-                                  <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                                    <span className="text-amber-700 dark:text-amber-300 mr-1">
-                                      {ab.key}
-                                    </span>
-                                    {ab.name}
-                                  </p>
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                                      <span className="text-amber-700 dark:text-amber-300 mr-1">
+                                        {ab.key}
+                                      </span>
+                                      {ab.name}
+                                    </p>
+                                    {rangeInfo && (
+                                      <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                        {rangeInfo.secondaryLabel
+                                          ? `${officialMeta.label} · ${rangeInfo.secondaryLabel}`
+                                          : officialMeta.label}
+                                      </p>
+                                    )}
+                                  </div>
                                 </div>
 
                                 {rangeInfo && (
-                                  <span className="font-mono-tabular text-[10px] font-bold px-1.5 py-0.5 rounded bg-[var(--theme-surface)] border border-[var(--theme-border)] text-sky-700 dark:text-sky-300 shrink-0">
-                                    {rangeInfo.displayText}
+                                  <span
+                                    className={`font-mono-tabular text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0 whitespace-nowrap ${
+                                      rangeInfo.isGlobal
+                                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300'
+                                        : 'bg-[var(--theme-surface)] border-[var(--theme-border)] text-sky-700 dark:text-sky-300'
+                                    }`}
+                                  >
+                                    {rangeInfo.badgeText}
                                   </span>
                                 )}
                               </button>
@@ -2211,10 +2730,10 @@ export function TacticalMapView({
                               )}
                             </div>
 
-                            {/* Shape Switcher when active on map (Official always highlighted) */}
+                            {/* Shape Switcher when active on map (Official always highlighted with ★) */}
                             {activeRing && (
                               <div className="px-2 pb-2 pt-1 border-t border-[var(--theme-border)] flex items-center gap-1 flex-wrap">
-                                {ABILITY_SHAPES.map((shape) => {
+                                {shapeChoices.map((shape) => {
                                   const meta = getAbilityShapeMeta(shape);
                                   const isCurrent = activeRing.shape === shape;
                                   const isOfficial = activeRing.officialShape === shape;
@@ -2229,6 +2748,7 @@ export function TacticalMapView({
                                           shape
                                         )
                                       }
+                                      title={meta.description}
                                       className={`px-1.5 py-0.5 rounded text-[10px] font-semibold transition-colors ${
                                         isCurrent
                                           ? 'bg-[var(--game-accent)] text-[var(--game-accent-fg)]'
