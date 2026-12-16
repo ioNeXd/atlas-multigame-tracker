@@ -42,8 +42,10 @@ import {
   classifyLolShopGroup,
   comparePrincipalWithFriends,
   computeAdaptiveSharpnessKernel,
+  computeBoomerangGeometry,
   computeContrastRatio,
   computeCrossGameComparison,
+  computeCurvedArcGeometry,
   computeDeadlockLevelStats,
   computeMatchComparativeStats,
   computePlayerPlayHabits,
@@ -53,6 +55,7 @@ import {
   computeSquareStageSize,
   computeTrueLineHalfWidthPct,
   computeTrueMapRadiusPct,
+  computeVectorLineGeometry,
   computeZoomedTooltipPosition,
   detectTurningPoints,
   estimateRankPercentile,
@@ -1100,9 +1103,9 @@ test('buildAccountScopedMatches strictly uses real fetched livePlayerProfiles an
   assert.equal(dlComp.recentForm.length, 4);
 });
 
-test('Atlas exposes semantic version v0.8.12 and modular i18n registry with 100% EN & PT-BR coverage', () => {
-  assert.equal(ATLAS_VERSION, '0.8.12');
-  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.12');
+test('Atlas exposes semantic version v0.8.13 and modular i18n registry with 100% EN & PT-BR coverage', () => {
+  assert.equal(ATLAS_VERSION, '0.8.13');
+  assert.equal(ATLAS_VERSION_LABEL, 'v0.8.13');
 
   const codes = REGISTERED_LOCALES.map((l) => l.code);
   assert.ok(codes.includes('pt-BR'));
@@ -2481,13 +2484,13 @@ test('Deadlock hero ability resolver accurately handles Vindicta, globals, dual-
   );
   assert.equal(flight.rangeNumeric, undefined);
 
-  // Vindicta 3 — Crow Familiar: selectable 45m projectile with 4m bounce splash
+  // Vindicta 3 — Crow Familiar: selectable 45m line-aoe projectile with 4m bounce splash
   const crow = resolveDeadlockAbilityMapRange(
     { VisualSplashRadius: { value: '4m' } },
     'Vindicta',
     '3'
   );
-  assert.equal(crow.officialShape, 'line');
+  assert.equal(crow.officialShape, 'line-aoe');
   assert.equal(crow.rangeNumeric, 45);
   assert.equal(crow.secondaryRadius, 4);
 
@@ -2614,10 +2617,114 @@ test('League of Legends ability resolver accurately maps globals, dual-range AoE
   assert.equal(computeTrueLineHalfWidthPct(caitR.widthNumeric, 'units', false), 0.3);
   // Every shape metadata label exists
   assert.equal(getAbilityShapeMeta('target-aoe').shortLabel, 'Alvo+AoE');
+  assert.equal(getAbilityShapeMeta('line-aoe').shortLabel, 'Linha+AoE');
+  assert.equal(getAbilityShapeMeta('vector-line').shortLabel, 'Vetorial');
+  assert.equal(getAbilityShapeMeta('arc').shortLabel, 'Arco');
+  assert.equal(getAbilityShapeMeta('boomerang').shortLabel, 'Ida/Volta');
+  assert.equal(getAbilityShapeMeta('global-line').shortLabel, 'Global Linha');
+  assert.equal(getAbilityShapeMeta('global-target').shortLabel, 'Global Mapa');
   assert.equal(getAbilityShapeMeta('wall').shortLabel, 'Muro');
   assert.equal(getAbilityShapeMeta('ring').shortLabel, 'Anel');
   assert.equal(getAbilityShapeMeta('tether').shortLabel, 'Vínculo');
 });
+
+test('Complex directional SVG geometry builders produce valid deterministic paths for arc, vector-line, and boomerang', () => {
+  // Curved Arc (Diana Q / Wraith Card Trick)
+  const arc = computeCurvedArcGeometry(50, 50, 70, 50, 1.0, 0.34);
+  assert.ok(arc.ribbonPath.startsWith('M ') && arc.ribbonPath.endsWith('Z'));
+  assert.ok(arc.centerPath.includes(' Q '));
+  assert.equal(arc.controlX, 60);
+  assert.ok(Math.abs(arc.controlY - 56.8) < 0.05);
+
+  // Vector-Cast Beam (Viktor E / Rumble R / Graves DL 2 / Doorman 2)
+  const vec = computeVectorLineGeometry(40, 40, 10, 0, 0.8, 12, 90, 1.2);
+  assert.ok(Math.abs(vec.startX - 48) < 0.01);
+  assert.ok(Math.abs(vec.startY - 40) < 0.01);
+  assert.ok(Math.abs(vec.endX - 48) < 0.01);
+  assert.ok(Math.abs(vec.endY - 52) < 0.01);
+  assert.equal(vec.polygonPoints.split(' ').length, 4);
+
+  // Boomerang Out-and-Back (Sivir Q / Ahri Q / Ekko Q / Ornn R)
+  const boom = computeBoomerangGeometry(50, 50, 10, 0, 1.0);
+  assert.equal(boom.corridorPoints.split(' ').length, 4);
+  assert.ok(boom.turnCapPath.includes(' A '));
+  assert.ok(boom.outboundStart.y > 50 && boom.returnStart.y < 50);
+  assert.ok(Math.abs(boom.outboundEnd.x - 60) < 0.01);
+  assert.ok(Math.abs(boom.returnEnd.x - 50) < 0.01);
+});
+
+test('Full LoL and Deadlock ability audit fixes globals, vector casts, arcs, boomerangs, line-aoe, charged ranges, and omits self-buffs', () => {
+  // LoL audited globals, self-buff omits & charged max ranges
+  const lilliaR = resolveLolAbilityMapRange('Lillia', 'R', '1600', [1600]);
+  assert.equal(lilliaR.isGlobal, true);
+  assert.equal(lilliaR.officialShape, 'global-target');
+
+  assert.equal(resolveLolAbilityMapRange('TahmKench', 'E', '2400', [2400]).rangeNumeric, undefined);
+  assert.equal(resolveLolAbilityMapRange('Karma', 'R', '1100', [1100]).rangeNumeric, undefined);
+  assert.equal(resolveLolAbilityMapRange('Draven', 'Q', '300', [300]).rangeNumeric, undefined);
+
+  const xerathQ = resolveLolAbilityMapRange('Xerath', 'Q', '750', [750]);
+  assert.equal(xerathQ.rangeNumeric, 1450);
+  const varusQ = resolveLolAbilityMapRange('Varus', 'Q', '895', [895]);
+  assert.equal(varusQ.rangeNumeric, 1595);
+
+  // LoL new complex directional geometries
+  const viktorE = resolveLolAbilityMapRange('Viktor', 'E', '525', [525]);
+  assert.equal(viktorE.officialShape, 'vector-line');
+  assert.equal(viktorE.secondaryRadius, 500);
+
+  const rumbleR = resolveLolAbilityMapRange('Rumble', 'R', '1750', [1750]);
+  assert.equal(rumbleR.officialShape, 'vector-line');
+  assert.equal(rumbleR.secondaryRadius, 1000);
+
+  const dianaQ = resolveLolAbilityMapRange('Diana', 'Q', '900', [900]);
+  assert.equal(dianaQ.officialShape, 'arc');
+  assert.equal(dianaQ.secondaryRadius, 195);
+
+  const sivirQ = resolveLolAbilityMapRange('Sivir', 'Q', '1250', [1250]);
+  assert.equal(sivirQ.officialShape, 'boomerang');
+  assert.equal(sivirQ.rangeNumeric, 1250);
+
+  const fizzR = resolveLolAbilityMapRange('Fizz', 'R', '1300', [1300]);
+  assert.equal(fizzR.officialShape, 'line-aoe');
+  assert.equal(fizzR.secondaryRadius, 450);
+
+  const briarR = resolveLolAbilityMapRange('Briar', 'R', '12000', [12000]);
+  assert.equal(briarR.officialShape, 'line-aoe');
+  assert.equal(briarR.secondaryRadius, 575);
+
+  const namiR = resolveLolAbilityMapRange('Nami', 'R', '2550', [2550]);
+  assert.equal(namiR.officialShape, 'line');
+  assert.equal(namiR.widthNumeric, 520);
+
+  // Deadlock audited refinements (Wraith arc, Graves vector-line, Kelvin ring, Holliday omit, Billy cone, Paige wide wave)
+  const wraithCard = resolveDeadlockAbilityMapRange({}, 'Espectra', '1');
+  assert.equal(wraithCard.officialShape, 'arc');
+  assert.equal(wraithCard.rangeNumeric, 40);
+  assert.equal(wraithCard.secondaryRadius, 4);
+
+  const gravesFissure = resolveDeadlockAbilityMapRange({}, 'Mortícia', '2');
+  assert.equal(gravesFissure.officialShape, 'vector-line');
+  assert.equal(gravesFissure.rangeNumeric, 24);
+  assert.equal(gravesFissure.secondaryRadius, 14);
+
+  const kelvinDome = resolveDeadlockAbilityMapRange({ AbilityCastRange: { value: '8m' } }, 'Kelvin', '4 (ULT)');
+  assert.equal(kelvinDome.officialShape, 'ring');
+  assert.equal(kelvinDome.rangeNumeric, 10);
+
+  const hollidayPassive = resolveDeadlockAbilityMapRange({ Radius: { value: '2m' } }, 'Holliday', '3');
+  assert.equal(hollidayPassive.rangeNumeric, undefined);
+
+  const billyCone = resolveDeadlockAbilityMapRange({ AbilityCastRange: { value: '4m' } }, 'Billy', '1');
+  assert.equal(billyCone.officialShape, 'cone');
+  assert.equal(billyCone.rangeNumeric, 10);
+
+  const paigeUlt = resolveDeadlockAbilityMapRange({ KnightChargeWidth: { value: '1.7m' } }, 'Gina', '4 (ULT)');
+  assert.equal(paigeUlt.isGlobal, true);
+  assert.equal(paigeUlt.officialShape, 'global-line');
+  assert.equal(paigeUlt.widthNumeric, 6);
+});
+
 
 
 

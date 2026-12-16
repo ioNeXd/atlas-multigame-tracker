@@ -28,9 +28,12 @@ import {
 } from 'lucide-react';
 import {
   computeAdaptiveSharpnessKernel,
+  computeBoomerangGeometry,
+  computeCurvedArcGeometry,
   computeSquareStageSize,
   computeTrueLineHalfWidthPct,
   computeTrueMapRadiusPct,
+  computeVectorLineGeometry,
   getAbilityShapeMeta,
   paginateItems,
   resolveOfficialAbilityShape,
@@ -105,7 +108,9 @@ interface ActiveRangeRing {
   shape: AbilityShape;
   officialShape: AbilityShape;
   angleDeg: number;
-  /** Fraction of cast range (0.15..1) for target-aoe / wall / tether placement */
+  /** Independent direction angle for vector-cast abilities (Viktor E, Rumble R, Irelia E, Graves DL 2, Doorman 2) */
+  vectorAngleDeg?: number;
+  /** Fraction of cast range (0.15..1) for target-aoe / line-aoe / vector-line / wall / tether placement */
   targetDistRatio?: number;
   /** Absolute map coordinates (0..100) for freely placeable global-target abilities */
   targetX?: number;
@@ -145,6 +150,10 @@ const STANDARD_ABILITY_SHAPES: AbilityShape[] = [
   'area',
   'target-aoe',
   'line',
+  'line-aoe',
+  'vector-line',
+  'arc',
+  'boomerang',
   'dash',
   'cone',
   'ring',
@@ -485,7 +494,7 @@ export function TacticalMapView({
   const [selectedTokenId, setSelectedTokenId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<
     | { kind: 'token' | 'note'; id: string }
-    | { kind: 'aim'; tokenId: string; ringId: string }
+    | { kind: 'aim' | 'vector-tip'; tokenId: string; ringId: string }
     | null
   >(null);
   const [spawnTeam, setSpawnTeam] = useState<'ally' | 'enemy'>('enemy');
@@ -885,7 +894,8 @@ export function TacticalMapView({
               ...ringSpec,
               shape: ringSpec.officialShape,
               angleDeg: defaultAngle,
-              targetDistRatio: 0.85,
+              vectorAngleDeg: defaultAngle - 35,
+              targetDistRatio: ringSpec.officialShape === 'line-aoe' ? 0.92 : 0.85,
               targetX: defaultTargetX,
               targetY: defaultTargetY,
             },
@@ -997,12 +1007,37 @@ export function TacticalMapView({
                 if (r.shape === 'global-target') {
                   return { ...r, angleDeg, targetX: pt.x, targetY: pt.y };
                 }
-                if (r.shape === 'target-aoe' || r.shape === 'wall' || r.shape === 'tether') {
+                if (
+                  r.shape === 'target-aoe' ||
+                  r.shape === 'line-aoe' ||
+                  r.shape === 'vector-line' ||
+                  r.shape === 'wall' ||
+                  r.shape === 'tether'
+                ) {
                   const maxR = Math.max(0.5, computeTrueMapRadiusPct(r.value, r.unit, 1));
-                  const ratio = clamp(dist / maxR, 0.15, 1);
+                  const ratio = clamp(dist / maxR, 0.18, 1);
                   return { ...r, angleDeg, targetDistRatio: ratio };
                 }
                 return { ...r, angleDeg };
+              }),
+            };
+          })
+        );
+      } else if (draggingId.kind === 'vector-tip') {
+        setTokens((prev) =>
+          prev.map((tk) => {
+            if (tk.instanceId !== draggingId.tokenId) return tk;
+            return {
+              ...tk,
+              activeRanges: tk.activeRanges.map((r) => {
+                if (r.id !== draggingId.ringId) return r;
+                const castR = computeTrueMapRadiusPct(r.value, r.unit, 1);
+                const oRad = (r.angleDeg * Math.PI) / 180;
+                const startX = tk.x + Math.cos(oRad) * castR * (r.targetDistRatio ?? 0.85);
+                const startY = tk.y + Math.sin(oRad) * castR * (r.targetDistRatio ?? 0.85);
+                const vectorAngleDeg =
+                  (Math.atan2(pt.y - startY, pt.x - startX) * 180) / Math.PI;
+                return { ...r, vectorAngleDeg };
               }),
             };
           })
@@ -1592,7 +1627,7 @@ export function TacticalMapView({
               </g>
             )}
 
-            {/* 5. Active Hero Ability Range Projections (True Scale + All 10 Precision Shapes) */}
+            {/* 5. Active Hero Ability Range Projections (True Scale + All 14 Precision Shapes) */}
             <g id="tactical-ability-ranges">
               {tokens.map((tk) =>
                 tk.activeRanges.map((ring) => {
@@ -1607,8 +1642,13 @@ export function TacticalMapView({
                   // Compute interactive aim / target anchor per shape
                   const isGlobalLine = ring.shape === 'global-line';
                   const isGlobalTarget = ring.shape === 'global-target';
+                  const isVectorLine = ring.shape === 'vector-line';
                   const isDualTarget =
-                    ring.shape === 'target-aoe' || ring.shape === 'wall' || ring.shape === 'tether';
+                    ring.shape === 'target-aoe' ||
+                    ring.shape === 'line-aoe' ||
+                    ring.shape === 'vector-line' ||
+                    ring.shape === 'wall' ||
+                    ring.shape === 'tether';
                   const isMapWideGlobal = isGlobalTarget && !secRadius;
 
                   const aimDist = isGlobalLine
@@ -1632,19 +1672,50 @@ export function TacticalMapView({
                     isGlobalLine
                   );
 
+                  const vectorLength = secRadius ?? Math.max(2.6, radius * 0.72);
+                  const vectorAngleDeg = ring.vectorAngleDeg ?? ring.angleDeg - 35;
+                  const vectorGeo = isVectorLine
+                    ? computeVectorLineGeometry(
+                        tk.x,
+                        tk.y,
+                        radius,
+                        ring.angleDeg,
+                        distRatio,
+                        vectorLength,
+                        vectorAngleDeg,
+                        lineHalfWidth
+                      )
+                    : null;
+
+                  const arcGeo =
+                    ring.shape === 'arc'
+                      ? computeCurvedArcGeometry(tk.x, tk.y, aimX, aimY, lineHalfWidth, 0.34)
+                      : null;
+
+                  const boomerangGeo =
+                    ring.shape === 'boomerang'
+                      ? computeBoomerangGeometry(tk.x, tk.y, radius, ring.angleDeg, Math.max(lineHalfWidth, 0.65))
+                      : null;
+
                   // Keep label cleanly positioned within 0..100 viewport bounds
                   const labelX = isMapWideGlobal
                     ? 50
-                    : hasAimHandle
-                      ? clamp(aimX, 12, 88)
-                      : clamp(tk.x, 12, 88);
+                    : vectorGeo
+                      ? clamp((vectorGeo.startX + vectorGeo.endX) / 2, 12, 88)
+                      : hasAimHandle
+                        ? clamp(aimX, 12, 88)
+                        : clamp(tk.x, 12, 88);
                   const labelY = isMapWideGlobal
                     ? 6.2
-                    : ring.shape === 'target-aoe' || (isGlobalTarget && secRadius)
-                      ? clamp(aimY - (secRadius ?? 2) - 1.3 * iconScale, 4.5, 96)
-                      : hasAimHandle
-                        ? clamp(aimY - 1.7 * iconScale, 4.5, 96)
-                        : clamp(tk.y - radius - 1.1 * iconScale, 4.5, 96);
+                    : vectorGeo
+                      ? clamp(Math.min(vectorGeo.startY, vectorGeo.endY) - 1.5 * iconScale, 4.5, 96)
+                      : ring.shape === 'target-aoe' ||
+                          ring.shape === 'line-aoe' ||
+                          (isGlobalTarget && secRadius)
+                        ? clamp(aimY - (secRadius ?? 2) - 1.3 * iconScale, 4.5, 96)
+                        : hasAimHandle
+                          ? clamp(aimY - 1.7 * iconScale, 4.5, 96)
+                          : clamp(tk.y - radius - 1.1 * iconScale, 4.5, 96);
 
                   return (
                     <g key={`${tk.instanceId}-${ring.id}`} data-ability-shape={ring.shape}>
@@ -1724,15 +1795,23 @@ export function TacticalMapView({
                             strokeWidth={0.32 * iconScale}
                             strokeDasharray={`${0.9 * iconScale} ${0.65 * iconScale}`}
                           />
-                          {/* Affected AoE Circle at Landing Point */}
+                          {/* Affected AoE Circle + Center Stake/Pin Reticle at Landing Point */}
                           <circle
                             cx={aimX}
                             cy={aimY}
                             r={secRadius ?? Math.max(1.1, Math.min(3.2, radius * 0.28))}
                             fill={strokeColor}
-                            fillOpacity="0.25"
+                            fillOpacity="0.24"
                             stroke={strokeColor}
                             strokeWidth={0.48 * iconScale}
+                          />
+                          <circle
+                            cx={aimX}
+                            cy={aimY}
+                            r={0.55 * iconScale}
+                            fill="#FFFFFF"
+                            stroke={strokeColor}
+                            strokeWidth={0.28 * iconScale}
                           />
                         </g>
                       )}
@@ -1771,6 +1850,220 @@ export function TacticalMapView({
                               fillOpacity="0.16"
                               stroke={strokeColor}
                               strokeWidth={0.36 * iconScale}
+                              strokeDasharray={`${0.85 * iconScale} ${0.65 * iconScale}`}
+                            />
+                          )}
+                        </g>
+                      )}
+
+                      {/* 4B. Projectile + Secondary Detonation AoE (Vindicta 3, Seven 1, Fizz R, Briar R, Sejuani R, Anivia Q) */}
+                      {ring.shape === 'line-aoe' && (
+                        <g pointerEvents="none">
+                          {/* Subtle Max Range Arc Limit */}
+                          <circle
+                            cx={tk.x}
+                            cy={tk.y}
+                            r={radius}
+                            fill="none"
+                            stroke={strokeColor}
+                            strokeOpacity="0.24"
+                            strokeWidth={0.26 * iconScale}
+                            strokeDasharray={`${1.1 * iconScale} ${1.0 * iconScale}`}
+                          />
+                          {/* Directional Projectile Corridor to Detonation Point */}
+                          <polygon
+                            points={buildDirectionalRectPoints(
+                              tk.x,
+                              tk.y,
+                              aimDist,
+                              lineHalfWidth,
+                              ring.angleDeg
+                            )}
+                            fill={strokeColor}
+                            fillOpacity="0.2"
+                            stroke={strokeColor}
+                            strokeOpacity="0.82"
+                            strokeWidth={0.34 * iconScale}
+                          />
+                          <line
+                            x1={tk.x}
+                            y1={tk.y}
+                            x2={aimX}
+                            y2={aimY}
+                            stroke="#FFFFFF"
+                            strokeOpacity="0.72"
+                            strokeWidth={0.22 * iconScale}
+                            strokeDasharray={`${1.1 * iconScale} ${0.7 * iconScale}`}
+                          />
+                          {/* Secondary Explosion / Bounce AoE Circle at Impact */}
+                          <circle
+                            cx={aimX}
+                            cy={aimY}
+                            r={secRadius ?? Math.max(1.3, lineHalfWidth * 2.4)}
+                            fill={strokeColor}
+                            fillOpacity="0.26"
+                            stroke={strokeColor}
+                            strokeWidth={0.48 * iconScale}
+                          />
+                          <circle
+                            cx={aimX}
+                            cy={aimY}
+                            r={(secRadius ?? Math.max(1.3, lineHalfWidth * 2.4)) * 0.45}
+                            fill="none"
+                            stroke="#FFFFFF"
+                            strokeOpacity="0.55"
+                            strokeWidth={0.24 * iconScale}
+                            strokeDasharray={`${0.6 * iconScale} ${0.5 * iconScale}`}
+                          />
+                        </g>
+                      )}
+
+                      {/* 4C. Vector-Cast Beam / Carpet / Portal (Viktor E, Rumble R, Irelia E, Taliyah W, Graves DL 2, Doorman 2) */}
+                      {ring.shape === 'vector-line' && vectorGeo && (
+                        <g pointerEvents="none">
+                          {/* Outer Cast Range Perimeter */}
+                          <circle
+                            cx={tk.x}
+                            cy={tk.y}
+                            r={radius}
+                            fill={strokeColor}
+                            fillOpacity="0.035"
+                            stroke={strokeColor}
+                            strokeOpacity="0.45"
+                            strokeWidth={0.32 * iconScale}
+                            strokeDasharray={`${1.2 * iconScale} ${0.9 * iconScale}`}
+                          />
+                          {/* Subtle Cast Tether from Hero to Vector Origin */}
+                          <line
+                            x1={tk.x}
+                            y1={tk.y}
+                            x2={vectorGeo.startX}
+                            y2={vectorGeo.startY}
+                            stroke={strokeColor}
+                            strokeOpacity="0.45"
+                            strokeWidth={0.26 * iconScale}
+                            strokeDasharray={`${0.7 * iconScale} ${0.7 * iconScale}`}
+                          />
+                          {/* Independently Aimed Vector Beam / Carpet */}
+                          <polygon
+                            points={vectorGeo.polygonPoints}
+                            fill={strokeColor}
+                            fillOpacity="0.32"
+                            stroke={strokeColor}
+                            strokeWidth={0.44 * iconScale}
+                          />
+                          <line
+                            x1={vectorGeo.startX}
+                            y1={vectorGeo.startY}
+                            x2={vectorGeo.endX}
+                            y2={vectorGeo.endY}
+                            stroke="#FFFFFF"
+                            strokeOpacity="0.85"
+                            strokeWidth={0.26 * iconScale}
+                            strokeDasharray={`${1.1 * iconScale} ${0.7 * iconScale}`}
+                          />
+                          {/* Vector Origin Anchor Ring */}
+                          <circle
+                            cx={vectorGeo.startX}
+                            cy={vectorGeo.startY}
+                            r={1.0 * iconScale}
+                            fill={strokeColor}
+                            fillOpacity="0.55"
+                            stroke="#FFFFFF"
+                            strokeWidth={0.3 * iconScale}
+                          />
+                        </g>
+                      )}
+
+                      {/* 4D. Curved Crescent / Guided Arc (Diana Q, Vel'Koz Q, Yuumi Q, Wraith 1, Sinclair 1) */}
+                      {ring.shape === 'arc' && arcGeo && (
+                        <g pointerEvents="none">
+                          <circle
+                            cx={tk.x}
+                            cy={tk.y}
+                            r={radius}
+                            fill="none"
+                            stroke={strokeColor}
+                            strokeOpacity="0.22"
+                            strokeWidth={0.24 * iconScale}
+                            strokeDasharray={`${1.0 * iconScale} ${1.0 * iconScale}`}
+                          />
+                          <path
+                            d={arcGeo.ribbonPath}
+                            fill={strokeColor}
+                            fillOpacity="0.24"
+                            stroke={strokeColor}
+                            strokeWidth={0.38 * iconScale}
+                          />
+                          <path
+                            d={arcGeo.centerPath}
+                            fill="none"
+                            stroke="#FFFFFF"
+                            strokeOpacity="0.82"
+                            strokeWidth={0.24 * iconScale}
+                            strokeDasharray={`${1.1 * iconScale} ${0.7 * iconScale}`}
+                          />
+                          <circle
+                            cx={aimX}
+                            cy={aimY}
+                            r={secRadius ?? Math.max(1.0, lineHalfWidth * 1.9)}
+                            fill={strokeColor}
+                            fillOpacity="0.26"
+                            stroke={strokeColor}
+                            strokeWidth={0.44 * iconScale}
+                          />
+                        </g>
+                      )}
+
+                      {/* 4E. Boomerang Out-and-Back Trajectory (Sivir Q, Ahri Q, Ekko Q, Gnar Q, Akshan Q, Swain E, Aurora Q, Ornn R) */}
+                      {ring.shape === 'boomerang' && boomerangGeo && (
+                        <g pointerEvents="none">
+                          <polygon
+                            points={boomerangGeo.corridorPoints}
+                            fill={strokeColor}
+                            fillOpacity="0.18"
+                            stroke={strokeColor}
+                            strokeOpacity="0.72"
+                            strokeWidth={0.34 * iconScale}
+                          />
+                          <path
+                            d={boomerangGeo.turnCapPath}
+                            fill={strokeColor}
+                            fillOpacity="0.24"
+                            stroke={strokeColor}
+                            strokeWidth={0.42 * iconScale}
+                          />
+                          {/* Outbound forward rail */}
+                          <line
+                            x1={boomerangGeo.outboundStart.x}
+                            y1={boomerangGeo.outboundStart.y}
+                            x2={boomerangGeo.outboundEnd.x}
+                            y2={boomerangGeo.outboundEnd.y}
+                            stroke="#FFFFFF"
+                            strokeOpacity="0.88"
+                            strokeWidth={0.24 * iconScale}
+                            strokeDasharray={`${1.2 * iconScale} ${0.65 * iconScale}`}
+                          />
+                          {/* Return reverse rail */}
+                          <line
+                            x1={boomerangGeo.returnStart.x}
+                            y1={boomerangGeo.returnStart.y}
+                            x2={boomerangGeo.returnEnd.x}
+                            y2={boomerangGeo.returnEnd.y}
+                            stroke={strokeColor}
+                            strokeOpacity="0.95"
+                            strokeWidth={0.3 * iconScale}
+                            strokeDasharray={`${0.65 * iconScale} ${0.55 * iconScale}`}
+                          />
+                          {secRadius && (
+                            <circle
+                              cx={aimX}
+                              cy={aimY}
+                              r={secRadius}
+                              fill={strokeColor}
+                              fillOpacity="0.2"
+                              stroke={strokeColor}
+                              strokeWidth={0.38 * iconScale}
                               strokeDasharray={`${0.85 * iconScale} ${0.65 * iconScale}`}
                             />
                           )}
@@ -2080,6 +2373,38 @@ export function TacticalMapView({
                               strokeWidth={0.5 * iconScale}
                             />
                           )}
+                        </g>
+                      )}
+
+                      {/* Independent Second Tip Handle for Vector-Cast Abilities */}
+                      {isVectorLine && vectorGeo && tool === 'select' && (
+                        <g
+                          className="cursor-grab active:cursor-grabbing"
+                          data-handle-kind="vector-tip"
+                          onPointerDown={(ev) => {
+                            ev.stopPropagation();
+                            setSelectedTokenId(tk.instanceId);
+                            setDraggingId({
+                              kind: 'vector-tip',
+                              tokenId: tk.instanceId,
+                              ringId: ring.id,
+                            });
+                          }}
+                        >
+                          <circle
+                            cx={vectorGeo.endX}
+                            cy={vectorGeo.endY}
+                            r={2.1 * iconScale}
+                            fill="transparent"
+                          />
+                          <circle
+                            cx={vectorGeo.endX}
+                            cy={vectorGeo.endY}
+                            r={1.35 * iconScale}
+                            fill="#FBBF24"
+                            stroke="#090D14"
+                            strokeWidth={0.42 * iconScale}
+                          />
                         </g>
                       )}
                     </g>
